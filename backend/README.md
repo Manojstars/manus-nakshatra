@@ -92,3 +92,34 @@ rules, shodashottari start counting.
   Venus ayana (north-loving), Sun chesta cap, Moon drik benefic only
   waxing. Regression tests pin exaltation=60/debilitation=0 and
   strong-house dig=60/opposite=0. Pre-fix shadbala/ishta values are void.
+
+## 10x backend layer (2026-12-19)
+
+- `POST /nakshatra/api/panchang` — body `{"date":"YYYY-MM-DD","lat":12.97,"lon":77.59,"timezone":"Asia/Calcutta"}` (optional `ayanamsa`).
+  Returns vara, sunrise/sunset/next sunrise (pyswisseph `rise_trans`,
+  Moshier), tithi/nakshatra/yoga/karana prevailing at sunrise each with
+  actual start/end times, rahu kaal / yamaganda / gulika / abhijit
+  windows, choghadiya day + night tables (8+8, quality labelled), hora
+  table (24, Chaldean order). Windows carry local + UTC ISO times and
+  `isCurrent`. Caps 12/min/IP, 200/day.
+- `POST /nakshatra/api/compat` — body `{"a":{...birth},"b":{...birth}}`
+  (birth fields as charts). Returns cited Moon sign/nakshatra/pada and
+  lagna for both, full Ashtakoota 36-guna breakdown (varna, vashya,
+  tara, yoni, graha maitri, gana, bhakoot, nadi; each with score/max/
+  inputs/note), total + classical band, manglik check for both (Mars
+  house from lagna and Moon; cancellations not evaluated). `a` is
+  treated as groom, `b` as bride for directional kootas. Vashya/yoni/
+  gana use labelled simplified matrices (schools vary); nadi
+  exceptions not applied. Caps 12/min/IP, 200/day.
+- `POST /nakshatra/api/chat/stream` — same body, caps (6/min/IP,
+  60/day, shared with `/chat`), system prompt and validation as
+  `/chat`; responds `text/event-stream` with
+  `data: {"delta":"..."}` events, ending `data: {"done":true,"model":...}`
+  or `data: {"error":"..."}` on upstream failure. Validation/cap
+  failures are plain JSON errors before the stream starts.
+- Charts payload additions (backward compatible): `transits.ingress`
+  (next sign-change date per graha, first crossing) and `transitBala`
+  (tara bala + chandra bala of transit Moon vs natal Moon).
+- Tests: `PYTHONPATH=/opt/nakshatra/vendor:. python3 tests_upgrade.py`
+  (67 checks incl. fake-upstream SSE integration) plus the charts and
+  advanced suites.

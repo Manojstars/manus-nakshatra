@@ -6,6 +6,8 @@ from the process env only and never reaches clients, logs, or responses.
 Contract:
   GET  /api/health -> {"ok": true}
   POST /api/chat   -> {"reply": "...", "model": "...", "provider": "..."}
+  POST /api/chat/stream -> SSE data: {"delta": "..."} ... {"done": true}
+  POST /api/charts, /api/rectify, /api/panchang, /api/compat -> JSON
 Both also answer under the /nakshatra prefix (Funnel may or may not strip).
 Personal context from requests is never logged.
 """
@@ -34,12 +36,14 @@ MAX_TOTAL_CHARS = 12000
 MAX_CONTEXT_CHARS = 2000
 RATE_PER_MIN_IP = 6
 RATE_PER_DAY_TOTAL = 60
-CAPS = {"chat": (6, 60), "charts": (12, 200), "rectify": (6, 60)}
+CAPS = {"chat": (6, 60), "charts": (12, 200), "rectify": (6, 60),
+        "panchang": (12, 200), "compat": (12, 200)}
 LANGUAGES = {"English", "Hindi", "Tamil"}
 
 _state_lock = threading.Lock()
 _ip_hits = defaultdict(deque)
-_day = {"date": "", "count": 0, "charts": 0, "rectify": 0}
+_day = {"date": "", "count": 0, "charts": 0, "rectify": 0,
+        "panchang": 0, "compat": 0}
 _llm_sem = threading.Semaphore(2)
 STATE_FILE = os.path.join(os.environ.get("STATE_DIRECTORY", "/tmp"), "nakshatra-state.json")
 
@@ -49,9 +53,8 @@ def _load_day():
         with open(STATE_FILE) as f:
             d = json.load(f)
         _day["date"] = str(d.get("date", ""))
-        _day["count"] = int(d.get("count", 0))
-        _day["charts"] = int(d.get("charts", 0))
-        _day["rectify"] = int(d.get("rectify", 0))
+        for k in ("count", "charts", "rectify", "panchang", "compat"):
+            _day[k] = int(d.get(k, 0))
     except Exception:
         pass
 
@@ -82,10 +85,9 @@ def check_caps(ip, kind="chat"):
             return False, "Rate limit: please wait a minute and try again."
         if _day["date"] != today:
             _day["date"] = today
-            _day["count"] = 0
-            _day["charts"] = 0
-            _day["rectify"] = 0
-        day_key = {"chat": "count", "charts": "charts", "rectify": "rectify"}[kind]
+            for k in ("count", "charts", "rectify", "panchang", "compat"):
+                _day[k] = 0
+        day_key = {"chat": "count"}.get(kind, kind)
         if _day[day_key] >= per_day:
             return False, "Daily limit reached for this personal app. Try again tomorrow."
         dq.append(now)
@@ -154,10 +156,7 @@ def validate(body):
     return mode, messages, ctx
 
 
-def call_llm(mode, messages, ctx):
-    """Returns (status, payload_dict). Logs status/model/latency only."""
-    if not LLM_KEY:
-        return 503, {"error": "AI is not configured on the server yet."}
+def _upstream_request(mode, messages, ctx, stream):
     upstream_messages = [{"role": "system", "content": system_prompt(mode, ctx)}]
     if mode == "greeting":
         upstream_messages.append(
@@ -169,12 +168,92 @@ def call_llm(mode, messages, ctx):
         "messages": upstream_messages,
         "temperature": 0.7,
         "max_tokens": MAX_TOKENS,
-        "stream": False,
+        "stream": bool(stream),
     }).encode()
-    req = urllib.request.Request(
+    return urllib.request.Request(
         f"{LLM_BASE}/chat/completions", data=payload, method="POST",
         headers={"Authorization": f"Bearer {LLM_KEY}",
                  "Content-Type": "application/json"})
+
+
+def parse_sse_line(line):
+    """One upstream SSE line -> (delta_text, model, is_done).
+    Tolerates non-JSON keepalives and delta/message content shapes."""
+    line = line.strip()
+    if not line.startswith("data:"):
+        return "", None, False
+    data = line[5:].strip()
+    if data == "[DONE]":
+        return "", None, True
+    try:
+        obj = json.loads(data)
+    except ValueError:
+        return "", None, False
+    model = str(obj["model"]) if obj.get("model") else None
+    choices = obj.get("choices") or []
+    delta = ""
+    if choices:
+        part = choices[0].get("delta") or choices[0].get("message") or {}
+        delta = str(part.get("content") or "")
+    return delta, model, False
+
+
+def stream_llm(mode, messages, ctx, emit):
+    """Stream upstream SSE, calling emit(event_dict) per delta and once
+    at the end ({done,model} or {error}). Same caps/prompt as /chat;
+    caller enforces caps before calling. Logs status/model/latency only."""
+    if not LLM_KEY:
+        emit({"error": "AI is not configured on the server yet."})
+        return
+    req = _upstream_request(mode, messages, ctx, stream=True)
+    started = time.monotonic()
+    if not _llm_sem.acquire(timeout=10):
+        emit({"error": "AI is busy right now; try again in a moment."})
+        return
+    model, got_any = None, False
+    try:
+        with urllib.request.urlopen(req, timeout=UPSTREAM_TIMEOUT) as r:
+            for raw in r:
+                delta, m, done = parse_sse_line(raw.decode("utf-8", "replace"))
+                if m:
+                    model = m
+                if delta:
+                    got_any = True
+                    emit({"delta": delta})
+                if done:
+                    break
+    except urllib.error.HTTPError as e:
+        print(f"chat-stream mode={mode} upstream_http={e.code} "
+              f"ms={int((time.monotonic()-started)*1000)}", flush=True)
+        emit({"error": "AI routes are rate-limited right now; try again shortly."
+              if e.code == 429 else
+              "AI route unavailable right now; try again shortly."})
+        return
+    except Exception as e:  # timeout / connection / client disconnect
+        print(f"chat-stream mode={mode} upstream_error={type(e).__name__} "
+              f"ms={int((time.monotonic()-started)*1000)}", flush=True)
+        if not got_any:
+            emit({"error": "AI took too long to answer; try again."})
+        else:
+            emit({"done": True, "model": model, "truncated": True})
+        return
+    finally:
+        _llm_sem.release()
+    if not got_any:
+        print(f"chat-stream mode={mode} upstream_empty "
+              f"ms={int((time.monotonic()-started)*1000)}", flush=True)
+        emit({"error": "AI returned an empty reply; try again."})
+        return
+    print(f"chat-stream mode={mode} ok model={model or '?'} "
+          f"ms={int((time.monotonic()-started)*1000)}", flush=True)
+    emit({"done": True, "model": model})
+
+
+def call_llm(mode, messages, ctx):
+    """Returns (status, payload_dict). Logs status/model/latency only."""
+    if not LLM_KEY:
+        return 503, {"error": "AI is not configured on the server yet."}
+    req = _upstream_request(mode, messages, ctx, stream=False)
     started = time.monotonic()
     if not _llm_sem.acquire(timeout=10):
         return 429, {"error": "AI is busy right now; try again in a moment."}
@@ -273,8 +352,14 @@ class Handler(BaseHTTPRequestHandler):
             return
         started = time.monotonic()
         try:
-            from charts import compute_charts, compute_rectify
-            payload = compute_charts(body) if kind == "charts" else compute_rectify(body)
+            if kind in ("panchang", "compat"):
+                from upgrade import compute_compat, compute_panchang
+                payload = (compute_panchang(body) if kind == "panchang"
+                           else compute_compat(body))
+            else:
+                from charts import compute_charts, compute_rectify
+                payload = (compute_charts(body) if kind == "charts"
+                           else compute_rectify(body))
         except ValueError as e:
             self._send(400, {"error": str(e)})
             return
@@ -286,14 +371,27 @@ class Handler(BaseHTTPRequestHandler):
         print(f"{kind} ok ms={int((time.monotonic()-started)*1000)}", flush=True)
         self._send(200, payload)
 
+    def _send_sse_headers(self):
+        self.send_response(200)
+        origin = self.headers.get("Origin")
+        self.send_header("Access-Control-Allow-Origin", origin or "*")
+        if origin:
+            self.send_header("Vary", "Origin")
+        self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+        self.send_header("Access-Control-Allow-Headers", "Content-Type")
+        self.send_header("Content-Type", "text/event-stream")
+        self.send_header("Cache-Control", "no-cache")
+        self.send_header("X-Accel-Buffering", "no")
+        self.send_header("Connection", "close")
+        self.end_headers()
+        self.close_connection = True
+
     def do_POST(self):
-        if self._path() == "/api/charts":
-            self._compute("charts")
+        if self._path() in ("/api/charts", "/api/rectify",
+                            "/api/panchang", "/api/compat"):
+            self._compute(self._path().rsplit("/", 1)[1])
             return
-        if self._path() == "/api/rectify":
-            self._compute("rectify")
-            return
-        if self._path() != "/api/chat":
+        if self._path() not in ("/api/chat", "/api/chat/stream"):
             self._send(404, {"error": "Not found."})
             return
         try:
@@ -311,9 +409,24 @@ class Handler(BaseHTTPRequestHandler):
             return
         fwd = (self.headers.get("X-Forwarded-For") or "").split(",")[0].strip()
         ip = fwd or self.client_address[0]
-        ok, err = check_caps(ip)
+        ok, err = check_caps(ip)  # stream shares the chat caps
         if not ok:
             self._send(429, {"error": err})
+            return
+        if self._path() == "/api/chat/stream":
+            self._send_sse_headers()
+
+            def emit(event):
+                try:
+                    self.wfile.write(
+                        f"data: {json.dumps(event)}\n\n".encode())
+                    self.wfile.flush()
+                except (BrokenPipeError, ConnectionResetError):
+                    raise
+            try:
+                stream_llm(mode, messages, ctx, emit)
+            except (BrokenPipeError, ConnectionResetError):
+                pass  # client went away; nothing logged with content
             return
         status, payload = call_llm(mode, messages, ctx)
         self._send(status, payload)

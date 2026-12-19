@@ -9,9 +9,12 @@ Live app: https://manojstars.github.io/manus-nakshatra/
 ## Features
 
 - **Today** — an AI guide greets you first from your chart, focus areas and journal,
-  with quick-reply chips and Listen (text-to-speech).
-- **Ask** — persistent chat with the guide (voice input where the browser supports
-  it), honest retry/resting states, clear-history.
+  with quick-reply chips and Listen (text-to-speech); panchang strip with hora and
+  choghadiya now, tara/chandra bala, personal day, do/avoid, mantra-of-the-day
+  counter with streaks, evening reflection prompt.
+- **Ask** — streaming chat (SSE when the backend provides it, honest fallback),
+  stop/regenerate, suggested follow-ups, voice conversation loop, persistent
+  history, retry/resting states.
 - **Deep Analysis** — all 16 divisional charts (D1–D60) as north-Indian diamonds,
   planet table, Vimshottari + Ashtottari/Yogini/Shodashottari + Jaimini
   Chara/Narayana/Sthira dashas with convergence, Shadbala/Bhavabala, Ashtakavarga
@@ -22,7 +25,20 @@ Live app: https://manojstars.github.io/manus-nakshatra/
   and cites placements for every conclusion.
 - **Engine settings** — ayanamsa (Lahiri, True Chitra, Krishnamurti, Raman,
   Yukteswar), topocentric/geocentric, mean/true node, 365.25/360-day dasha years.
-- **Panchang, Tarot, Numbers, Journal** — client-side, saved on device.
+- **Panchang** — tithi/nakshatra/yoga/karana/vara, sunrise/sunset, rahu kaal,
+  yamaganda, gulika, abhijit, choghadiya day/night and hora tables with the
+  current slot highlighted (server-computed when the endpoint is live, labelled
+  client approximation otherwise).
+- **Compatibility** — Ashtakoota 36-guna breakdown with Manglik check for both
+  charts (partial chart-cited view until the endpoint is live, never a faked score).
+- **Tarot** — 1/3/Celtic-lite spreads with reversals and AI interpretation.
+- **Numbers** — life path, destiny, soul urge, personality, personal year/month/day cycles.
+- **Journal** — mood/energy trend chart, search, tags, life-events timeline linked
+  to dasha periods, weekly AI review, export.
+- **Languages** — English/Hindi/Tamil UI toggle; AI replies in the chosen language.
+- **Experience** — animated starfield hero (reduced-motion safe), glass cards,
+  screen transitions and skeletons, tap-a-planet detail sheets, Sudarshana
+  three-pillar view, birth-time verification UI, remedies with streaks.
 - **Installable PWA** — works from the home screen; app shell cached offline.
 
 ## Privacy

@@ -4,112 +4,122 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <title>Manu's Nakshatra — personal daily guidance &amp; kundli</title>
-<meta name="description" content="A personal Vedic astrology companion: talk-first AI guide, all 16 divisional charts, dashas, strength scores and journal. Your profile stays on your device.">
+<meta name="description" content="A personal Vedic astrology companion: talk-first AI guide, all 16 divisional charts, complete panchang, compatibility, dashas, strength scores and journal. Your profile stays on your device.">
 <meta name="theme-color" content="#171233">
 <link rel="manifest" href="manifest.webmanifest">
 <link rel="icon" href="icons/icon.svg" type="image/svg+xml">
 <link rel="apple-touch-icon" href="icons/icon-192.png">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-<link href="https://fonts.googleapis.com/css2?family=Fraunces:opsz,wght@9..144,500;9..144,650&family=Manrope:wght@400;500;600;700;800&display=swap" rel="stylesheet">
+<link href="https://fonts.googleapis.com/css2?family=Fraunces:opsz,wght@9..144,500;9..144,650;9..144,800&family=Manrope:wght@400;500;600;700;800&display=swap" rel="stylesheet">
 <link rel="stylesheet" href="styles.css">
 </head>
 <body>
-<div class="stars" aria-hidden="true"></div>
+<canvas id="starfield" aria-hidden="true"></canvas>
+<div class="aurora" aria-hidden="true"></div>
 <header class="topbar">
   <div class="brand">
     <svg class="brand-mark" viewBox="0 0 48 48" aria-hidden="true"><circle cx="24" cy="24" r="21" fill="none" stroke="currentColor" stroke-width="1.6"/><path d="M24 8 L27.5 20.5 L40 24 L27.5 27.5 L24 40 L20.5 27.5 L8 24 L20.5 20.5 Z" fill="currentColor"/></svg>
     <div><strong>Manu's Nakshatra</strong><span id="brand-sub">Your sky, read personally</span></div>
   </div>
-  <button id="theme-toggle" class="ghost-btn" type="button" aria-label="Toggle light and dark theme">Theme</button>
+  <div class="row tight">
+    <label class="sr-only" for="lang-toggle">Language</label>
+    <select id="lang-toggle" class="pill-select" aria-label="Language">
+      <option value="English">EN</option><option value="Hindi">हिन्दी</option><option value="Tamil">தமிழ்</option>
+    </select>
+    <button id="theme-toggle" class="ghost-btn" type="button" aria-label="Toggle light and dark theme">Theme</button>
+  </div>
 </header>
 
+<aside id="rail-summary" class="rail-summary" aria-label="Chart summary"></aside>
+
 <main id="app" class="app">
-  <!-- Onboarding -->
   <section id="screen-onboard" class="screen" aria-labelledby="onboard-title">
-    <div class="hero card">
-      <p class="eyebrow">A personal guide, not a marketplace</p>
-      <h1 id="onboard-title">Your chart. Your guide. No astrologers for hire.</h1>
-      <p class="lede">Save your birth profile once. The guide greets you each morning, reads all sixteen divisional charts, and answers with placements cited — never fear, never per-minute billing.</p>
+    <div class="hero card glass">
+      <p class="eyebrow" data-i18n="heroEyebrow">A personal guide, not a marketplace</p>
+      <h1 id="onboard-title" data-i18n="heroTitle">Your chart. Your guide. No astrologers for hire.</h1>
+      <p class="lede" data-i18n="heroLede">Save your birth profile once. The guide greets you each morning, reads all sixteen divisional charts, and answers with placements cited — never fear, never per-minute billing.</p>
       <p class="privacy-note"><strong>Privacy:</strong> your profile, journal and chats are stored only in this browser on this device (localStorage). Birth details are sent to the chart engine only when you open Deep Analysis or chat, to compute your chart and reply; they are never stored in this public code or logged by the engine. Clear everything anytime from Profile.</p>
     </div>
-    <form id="profile-form" class="card form" novalidate>
-      <h2>Your birth profile</h2>
-      <label>Name <input name="name" autocomplete="name" required maxlength="60" placeholder="Your name"></label>
+    <form id="profile-form" class="card glass form" novalidate>
+      <h2 data-i18n="profileTitle">Your birth profile</h2>
+      <label><span data-i18n="name">Name</span> <input name="name" autocomplete="name" required maxlength="60" placeholder="Your name"></label>
       <div class="grid2">
-        <label>Birth date <input name="birthDate" type="date" required></label>
-        <label>Birth time <input name="birthTime" type="time" value="06:00"></label>
+        <label><span data-i18n="birthDate">Birth date</span> <input name="birthDate" type="date" required></label>
+        <label><span data-i18n="birthTime">Birth time</span> <input name="birthTime" type="time" value="06:00"></label>
       </div>
-      <label class="check"><input name="timeKnown" type="checkbox" checked> I know my birth time (needed for lagna and D-charts)</label>
-      <label>Birth place <input name="birthPlace" maxlength="80" placeholder="City, Country"></label>
+      <label class="check"><input name="timeKnown" type="checkbox" checked> <span data-i18n="timeKnown">I know my birth time (needed for lagna and D-charts)</span></label>
+      <label><span data-i18n="birthPlace">Birth place</span> <input name="birthPlace" maxlength="80" placeholder="City, Country"></label>
       <div class="grid2">
         <label>Latitude <input name="lat" type="number" step="0.0001" min="-90" max="90" placeholder="12.9716" required></label>
         <label>Longitude <input name="lon" type="number" step="0.0001" min="-180" max="180" placeholder="77.5946" required></label>
       </div>
       <div class="grid2">
         <label>Timezone <input name="timezone" value="Asia/Calcutta" maxlength="40"></label>
-        <label>Language
+        <label><span data-i18n="language">Language</span>
           <select name="language"><option>English</option><option>Hindi</option><option>Tamil</option></select>
         </label>
       </div>
-      <fieldset><legend>Focus areas</legend><div id="focus-areas" class="chips"></div></fieldset>
+      <fieldset><legend data-i18n="focus">Focus areas</legend><div id="focus-areas" class="chips"></div></fieldset>
       <p id="form-error" class="error" role="alert" hidden></p>
-      <button class="primary" type="submit">Save profile &amp; meet my guide</button>
-      <button class="ghost-btn" type="button" id="sample-fill">Fill a sample profile to explore</button>
+      <button class="primary big" type="submit" data-i18n="saveProfile">Save profile &amp; meet my guide</button>
+      <button class="ghost-btn" type="button" id="sample-fill" data-i18n="sample">Fill a sample profile to explore</button>
     </form>
   </section>
 
-  <!-- Today -->
   <section id="screen-today" class="screen" hidden aria-labelledby="today-title">
     <p class="eyebrow" id="today-date"></p>
-    <h1 id="today-title">Today</h1>
-    <div class="card guide-card">
-      <p class="eyebrow">Your guide speaks first</p>
+    <h1 id="today-title" data-i18n="today">Today</h1>
+    <div id="today-strip" class="strip" aria-live="polite"></div>
+    <div class="card glass guide-card">
+      <p class="eyebrow" data-i18n="guideFirst">Your guide speaks first</p>
       <div id="greeting" aria-live="polite"><div class="skeleton"></div><div class="skeleton short"></div></div>
       <div id="greeting-chips" class="chips"></div>
       <div class="row">
-        <button class="primary" id="greeting-listen" type="button">Listen</button>
-        <button class="ghost-btn" id="greeting-refresh" type="button">New greeting</button>
+        <button class="primary" id="greeting-listen" type="button" data-i18n="listen">Listen</button>
+        <button class="ghost-btn" id="greeting-refresh" type="button" data-i18n="newGreeting">New greeting</button>
       </div>
     </div>
-    <div class="card">
-      <h2>Check in</h2>
-      <p class="muted">One honest line for the journal. The guide reads it tomorrow.</p>
+    <div id="today-panels"></div>
+    <div class="card glass">
+      <h2 data-i18n="checkin">Check in</h2>
+      <p class="muted" data-i18n="checkinHint">One honest line for the journal. The guide reads it tomorrow.</p>
       <div class="grid2">
-        <label>Mood (1–5) <input id="checkin-mood" type="number" min="1" max="5" value="3"></label>
-        <label>Energy (1–5) <input id="checkin-energy" type="number" min="1" max="5" value="3"></label>
+        <label><span data-i18n="mood">Mood</span> (1–5) <input id="checkin-mood" type="number" min="1" max="5" value="3"></label>
+        <label><span data-i18n="energy">Energy</span> (1–5) <input id="checkin-energy" type="number" min="1" max="5" value="3"></label>
       </div>
-      <label>Note <textarea id="checkin-note" rows="2" maxlength="1000" placeholder="What is on your mind today?"></textarea></label>
-      <button class="primary" id="checkin-save" type="button">Save check-in</button>
+      <label><span data-i18n="note">Note</span> <textarea id="checkin-note" rows="2" maxlength="1000" placeholder="What is on your mind today?"></textarea></label>
+      <button class="primary" id="checkin-save" type="button" data-i18n="saveCheckin">Save check-in</button>
       <p id="checkin-status" class="muted" role="status"></p>
     </div>
-    <div class="card" id="today-panchang"></div>
+    <div class="card glass" id="today-panchang"></div>
   </section>
 
-  <!-- Ask -->
   <section id="screen-ask" class="screen" hidden aria-labelledby="ask-title">
-    <h1 id="ask-title">Ask your guide</h1>
-    <p class="muted">An AI reflective guide grounded in your chart and journal — not a human astrologer, no guarantees. Replies cite placements where chart data is available.</p>
+    <h1 id="ask-title" data-i18n="askTitle">Ask your guide</h1>
+    <p class="muted" data-i18n="askHint">An AI reflective guide grounded in your chart and journal — not a human astrologer, no guarantees. Replies cite placements where chart data is available.</p>
     <div id="chat-log" class="chat-log" aria-live="polite"></div>
     <p id="chat-status" class="muted" role="status"></p>
-    <form id="chat-form" class="chat-form">
+    <form id="chat-form" class="chat-form glass">
       <label class="sr-only" for="chat-input">Your question</label>
       <textarea id="chat-input" rows="2" maxlength="2000" placeholder="Ask about career, timing, relationships…"></textarea>
       <div class="row">
-        <button class="primary" type="submit" id="chat-send">Ask</button>
-        <button class="ghost-btn" type="button" id="chat-mic">Speak</button>
-        <button class="ghost-btn" type="button" id="chat-retry" hidden>Retry last</button>
-        <button class="ghost-btn" type="button" id="chat-clear">Clear history</button>
+        <button class="primary" type="submit" id="chat-send" data-i18n="ask">Ask</button>
+        <button class="ghost-btn" type="button" id="chat-stop" hidden data-i18n="stop">Stop</button>
+        <button class="ghost-btn" type="button" id="chat-mic" data-i18n="speak">Speak</button>
+        <button class="ghost-btn" type="button" id="chat-voice-loop" aria-pressed="false" data-i18n="voiceLoop">Voice conversation</button>
+        <button class="ghost-btn" type="button" id="chat-regen" hidden data-i18n="regenerate">Regenerate</button>
+        <button class="ghost-btn" type="button" id="chat-retry" hidden data-i18n="retry">Retry last</button>
+        <button class="ghost-btn" type="button" id="chat-clear" data-i18n="clearHistory">Clear history</button>
       </div>
     </form>
   </section>
 
-  <!-- Deep Analysis -->
   <section id="screen-deep" class="screen" hidden aria-labelledby="deep-title">
-    <h1 id="deep-title">Deep Analysis</h1>
+    <h1 id="deep-title" data-i18n="deepTitle">Deep Analysis</h1>
     <p class="muted">All sixteen divisional charts, strength scores, KP sub-lords and multi-dasha timing. Computed fact is kept separate from interpretation. Ephemeris: pyswisseph built-in Moshier (arc-second class, not NASA/JPL files).</p>
-    <details class="card" id="engine-settings">
-      <summary>Engine settings</summary>
+    <details class="card glass" id="engine-settings">
+      <summary data-i18n="engine">Engine settings</summary>
       <div class="grid2">
         <label>Ayanamsa
           <select id="set-ayanamsa">
@@ -128,54 +138,110 @@
         </label>
         <label class="check"><input id="set-topo" type="checkbox"> Topocentric (surface) coordinates</label>
       </div>
-      <button class="primary" id="charts-load" type="button">Compute my charts</button>
+      <button class="primary" id="charts-load" type="button" data-i18n="compute">Compute my charts</button>
       <p id="charts-status" class="muted" role="status"></p>
     </details>
     <div id="deep-results"></div>
-    <div class="card">
-      <h2>Analyse by life area</h2>
+    <div class="card glass" id="rectify-card">
+      <h2 data-i18n="rectify">Birth-time verification</h2>
+      <p class="muted">Exploratory only: score nearby birth-time offsets against dated life events. It never changes your profile by itself.</p>
+      <div id="rectify-events"></div>
+      <div class="row">
+        <button class="ghost-btn" id="rectify-add" type="button">Add event</button>
+        <button class="primary" id="rectify-run" type="button">Score offsets</button>
+      </div>
+      <div id="rectify-result" aria-live="polite"></div>
+    </div>
+    <div class="card glass">
+      <h2 data-i18n="analyseArea">Analyse by life area</h2>
       <p class="muted">Five-step protocol: integrity audit, three pillars, strength audit, three-witness rule, multi-dasha convergence, ashtakavarga/KP transit filter. Every conclusion cites placements.</p>
       <div id="analysis-areas" class="chips"></div>
       <div id="analysis-result" aria-live="polite"></div>
     </div>
   </section>
 
-  <!-- Panchang -->
   <section id="screen-panchang" class="screen" hidden aria-labelledby="panchang-title">
-    <h1 id="panchang-title">Panchang</h1>
-    <div class="card" id="panchang-body"></div>
+    <h1 id="panchang-title" data-i18n="panchang">Panchang</h1>
+    <div id="panchang-body"></div>
   </section>
 
-  <!-- Tarot -->
+  <section id="screen-compat" class="screen" hidden aria-labelledby="compat-title">
+    <h1 id="compat-title" data-i18n="compatTitle">Compatibility</h1>
+    <p class="muted">Ashtakoota 36-guna matching with a cited breakdown and Manglik check for both charts. A score is a classical model output, not a verdict on two people.</p>
+    <form id="compat-form" class="card glass form" novalidate>
+      <h2 data-i18n="partner">Partner profile</h2>
+      <label><span data-i18n="name">Name</span> <input name="name" maxlength="60" placeholder="Partner name"></label>
+      <div class="grid2">
+        <label><span data-i18n="birthDate">Birth date</span> <input name="birthDate" type="date" required></label>
+        <label><span data-i18n="birthTime">Birth time</span> <input name="birthTime" type="time" value="06:00"></label>
+      </div>
+      <div class="grid2">
+        <label>Latitude <input name="lat" type="number" step="0.0001" placeholder="13.0827" required></label>
+        <label>Longitude <input name="lon" type="number" step="0.0001" placeholder="80.2707" required></label>
+      </div>
+      <label>Timezone <input name="timezone" value="Asia/Calcutta" maxlength="40"></label>
+      <p id="compat-error" class="error" role="alert" hidden></p>
+      <button class="primary big" type="submit" data-i18n="match">Check compatibility</button>
+    </form>
+    <div id="compat-result" aria-live="polite"></div>
+  </section>
+
   <section id="screen-tarot" class="screen" hidden aria-labelledby="tarot-title">
-    <h1 id="tarot-title">Tarot</h1>
-    <p class="muted">Major arcana, drawn for reflection. Ask one clear question.</p>
-    <label>Question <input id="tarot-q" maxlength="200" placeholder="What should I focus on this week?"></label>
-    <button class="primary" id="tarot-draw" type="button">Draw three cards</button>
-    <div id="tarot-result" class="tarot-grid" aria-live="polite"></div>
-  </section>
-
-  <!-- Numbers -->
-  <section id="screen-numbers" class="screen" hidden aria-labelledby="numbers-title">
-    <h1 id="numbers-title">Numbers</h1>
-    <div class="card" id="numbers-body"></div>
-  </section>
-
-  <!-- Journal & Profile -->
-  <section id="screen-journal" class="screen" hidden aria-labelledby="journal-title">
-    <h1 id="journal-title">Journal &amp; Profile</h1>
-    <div class="card">
-      <h2>Today's entry</h2>
-      <label>Note <textarea id="journal-note" rows="3" maxlength="4000"></textarea></label>
-      <label>Gratitude <input id="journal-gratitude" maxlength="1000"></label>
-      <button class="primary" id="journal-save" type="button">Save today's entry</button>
+    <h1 id="tarot-title" data-i18n="tarot">Tarot</h1>
+    <p class="muted">Major arcana with reversals, drawn for reflection. Ask one clear question.</p>
+    <label><span data-i18n="question">Question</span> <input id="tarot-q" maxlength="200" placeholder="What should I focus on this week?"></label>
+    <label><span data-i18n="spread">Spread</span>
+      <select id="tarot-spread">
+        <option value="1">One card — today</option>
+        <option value="3" selected>Three cards — past / present / next</option>
+        <option value="5">Celtic-lite — five cards</option>
+      </select>
+    </label>
+    <div class="row">
+      <button class="primary" id="tarot-draw" type="button" data-i18n="draw">Draw cards</button>
+      <button class="ghost-btn" id="tarot-ai" type="button" hidden data-i18n="aiInterpret">AI interpretation</button>
     </div>
+    <div id="tarot-result" class="tarot-grid" aria-live="polite"></div>
+    <div id="tarot-ai-result" aria-live="polite"></div>
+  </section>
+
+  <section id="screen-numbers" class="screen" hidden aria-labelledby="numbers-title">
+    <h1 id="numbers-title" data-i18n="numbers">Numbers</h1>
+    <div id="numbers-body"></div>
+  </section>
+
+  <section id="screen-journal" class="screen" hidden aria-labelledby="journal-title">
+    <h1 id="journal-title" data-i18n="journalTitle">Journal &amp; Profile</h1>
+    <div class="card glass" id="journal-trend"></div>
+    <div class="card glass">
+      <h2 data-i18n="todayEntry">Today's entry</h2>
+      <label><span data-i18n="note">Note</span> <textarea id="journal-note" rows="3" maxlength="4000"></textarea></label>
+      <div class="grid2">
+        <label>Gratitude <input id="journal-gratitude" maxlength="1000"></label>
+        <label>Tags (comma separated) <input id="journal-tags" maxlength="200" placeholder="work, health"></label>
+      </div>
+      <div class="row">
+        <button class="primary" id="journal-save" type="button" data-i18n="saveEntry">Save today's entry</button>
+        <button class="ghost-btn" id="weekly-review" type="button" data-i18n="weekly">Weekly AI review</button>
+      </div>
+      <div id="weekly-result" aria-live="polite"></div>
+    </div>
+    <div class="card glass">
+      <h2 data-i18n="lifeEvents">Life events</h2>
+      <div class="grid2">
+        <label>Date <input id="event-date" type="date"></label>
+        <label>Event <input id="event-label" maxlength="120" placeholder="First foreign trip"></label>
+      </div>
+      <button class="ghost-btn" id="event-add" type="button">Add life event</button>
+      <div id="event-list"></div>
+    </div>
+    <label><span data-i18n="search">Search journal</span> <input id="journal-search" type="search" placeholder="Search notes, tags…"></label>
     <div id="journal-list"></div>
-    <div class="card">
-      <h2>Profile &amp; data</h2>
+    <div class="card glass">
+      <h2 data-i18n="profileData">Profile &amp; data</h2>
       <p id="profile-summary" class="muted"></p>
       <div class="row">
-        <button class="ghost-btn" id="profile-edit" type="button">Edit profile</button>
+        <button class="ghost-btn" id="profile-edit" type="button" data-i18n="editProfile">Edit profile</button>
         <button class="ghost-btn" id="data-export" type="button">Export my data (JSON)</button>
         <button class="ghost-btn danger" id="data-reset" type="button">Delete everything on this device</button>
       </div>
@@ -188,17 +254,18 @@
 </main>
 
 <nav class="tabbar" aria-label="Main">
-  <button data-nav="today" type="button">Today</button>
-  <button data-nav="ask" type="button">Ask</button>
-  <button data-nav="deep" type="button">Deep</button>
-  <button data-nav="panchang" type="button">Panchang</button>
-  <button data-nav="tarot" type="button">Tarot</button>
-  <button data-nav="numbers" type="button">Numbers</button>
-  <button data-nav="journal" type="button">Journal</button>
+  <button data-nav="today" type="button"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3M4.5 4.5l2 2M17.5 17.5l2 2M19.5 4.5l-2 2M6.5 17.5l-2 2"/></svg><span data-i18n="today">Today</span></button>
+  <button data-nav="ask" type="button"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 5h16v11H9l-5 4z"/></svg><span data-i18n="ask">Ask</span></button>
+  <button data-nav="deep" type="button"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="3" width="18" height="18"/><path d="M3 3l18 18M21 3L3 21M12 3l9 9-9 9-9-9z"/></svg><span data-i18n="deep">Deep</span></button>
+  <button data-nav="panchang" type="button"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 3"/></svg><span data-i18n="panchang">Panchang</span></button>
+  <button data-nav="compat" type="button"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="8" cy="12" r="5"/><circle cx="16" cy="12" r="5"/></svg><span data-i18n="matchNav">Match</span></button>
+  <button data-nav="tarot" type="button"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="5" y="3" width="14" height="18" rx="2"/><path d="M12 7l1.2 2.8L16 11l-2.8 1.2L12 15l-1.2-2.8L8 11l2.8-1.2z"/></svg><span data-i18n="tarot">Tarot</span></button>
+  <button data-nav="numbers" type="button"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 20V9l4-4v15M14 20V4h5v16"/></svg><span data-i18n="numbers">Numbers</span></button>
+  <button data-nav="journal" type="button"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 3h14v18H5zM9 3v18"/></svg><span data-i18n="journal">Journal</span></button>
 </nav>
 
 <div id="chart-modal" class="modal" hidden role="dialog" aria-modal="true" aria-labelledby="modal-title">
-  <div class="modal-card">
+  <div class="modal-card glass">
     <div class="row spread"><h2 id="modal-title"></h2><button class="ghost-btn" id="modal-close" type="button">Close</button></div>
     <div id="modal-body"></div>
   </div>

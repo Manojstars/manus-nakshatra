@@ -498,6 +498,12 @@ def compute_charts(body):
     dashas["convergence"] = adv.convergence_windows(
         vimshottari, jaimini, pos, lagna, now_utc)
 
+    # ---- 10x additions: transit ingress + tara/chandra bala ----
+    import upgrade as upg
+    ingress = {g: upg.next_ingress(transit_utc, g, ayanamsa,
+                                   p["nodeType"]) for g in GRAHAS}
+    bala = upg.transit_bala(pos["Moon"][0], t_pos["Moon"][0])
+
     return {
         "ephemeris": f"Swiss Ephemeris (pyswisseph {swe.version}, "
                      "built-in Moshier ephemeris; not JPL/NASA files)",
@@ -516,8 +522,11 @@ def compute_charts(body):
         "vargottama": vargottama,
         "vimshottari": vimshottari,
         "transits": {"at": transit_utc.isoformat(), "grahas": transits,
+                     "ingress": ingress,
                      "note": "houseFromLagna/houseFromMoon are whole-sign "
-                             "from natal lagna/Moon sign"},
+                             "from natal lagna/Moon sign; ingress is each "
+                             "graha's next sign change (first crossing)"},
+        "transitBala": bala,
         "yogas": _yogas(pos, lagna_sign, moon_sign),
         "sensitivity": sensitivity,
         "shadbala": shad,
