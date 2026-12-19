@@ -1,0 +1,28 @@
+feature,area,priority,original,clone,notes
+Daily horoscope by sign,horoscope,must,yes,yes,Becomes pre-personalized Today screen
+Weekly/monthly/yearly horoscope periods,horoscope,should,yes,yes,Period tabs on Today
+Pillar scores (career money love health),horoscope,must,yes,yes,Weighted to Manu focus areas plus spiritual practice
+Free natal chart / kundli from birth details,kundli,must,yes,yes,Approximate math labelled honestly
+Birth profile saved once,profile,must,partial,yes,Original re-asks; ours persists
+Unknown birth time path,kundli,must,partial,yes,Sun/moon only no ascendant claim
+Planetary placements list,kundli,should,yes,yes,Sun Moon Mars Mercury Jupiter Venus Saturn Rahu Ketu approx
+Nakshatra and rashi,kundli,should,yes,yes,From sidereal moon approx
+Today panchang (tithi vaar),panchang,must,yes,yes,Computed from sun-moon elongation approx
+Rahu kaal and shubh muhurat windows,panchang,should,yes,yes,Weekday-based segments for home city sunrise approx
+Choghadiya/hora/karana detail,panchang,could,yes,partial,Show karana; choghadiya if space
+Tarot draw with question,tarot,must,yes,yes,22 major arcana own meanings 1 and 3 card
+Numerology calculator,calculators,must,yes,yes,Life path destiny personal year/month/day
+Sun sign / rashi calculator,calculators,should,yes,yes,Folded into profile and kundli
+Compatibility / kundli matching,matching,should,yes,yes,Second person date only; sign+number breakdown
+Ask an expert chat,consult,must,yes,yes,Transformed: private reflective guide clearly not a human astrologer
+Reading history,profile,should,partial,yes,Saved tarot/ask/compatibility readings
+Journal / mood check-in,personal,should,no,yes,Added for Manu; original has none
+Language preference (Tamil Hindi English),personal,could,yes,partial,Greeting and mantra language; UI English v1
+Chat/call with live astrologers,marketplace,skip,yes,skip,Their network; deleted for personal app
+Expert filters ratings reviews,marketplace,skip,yes,skip,Their data; deleted
+Per-minute wallet and pricing,marketplace,skip,yes,skip,Free personal app; deleted
+AstroMall shop remedies,marketplace,skip,yes,skip,Nothing to sell Manu; practice instead
+Paid reports and live sessions,marketplace,skip,yes,skip,Deleted
+Testimonials and press logos,marketing,skip,yes,skip,Their IP and social proof
+Palmistry and face reading,methods,skip,yes,skip,Photo ML plus dubious claims
+Vastu consultation,methods,skip,yes,skip,Out of personal slice

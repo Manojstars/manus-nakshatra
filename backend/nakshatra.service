@@ -1,0 +1,26 @@
+[Unit]
+Description=Nakshatra chat proxy (FreeLLMAPI server-side)
+After=network.target docker.service
+
+[Service]
+Type=simple
+DynamicUser=yes
+StateDirectory=nakshatra
+WorkingDirectory=/opt/nakshatra
+EnvironmentFile=/opt/nakshatra/.env
+Environment=PORT=8921
+Environment=BASE_PATH=/nakshatra
+Environment=FREELLMAPI_URL=http://127.0.0.1:3001/v1
+Environment=PYTHONPATH=/opt/nakshatra/vendor:/opt/nakshatra
+ExecStart=/usr/bin/python3 /opt/nakshatra/app.py
+Restart=on-failure
+RestartSec=3
+MemoryMax=128M
+CPUQuota=25%
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+
+[Install]
+WantedBy=multi-user.target

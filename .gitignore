@@ -1,0 +1,7 @@
+private/
+*.env
+.env
+charts*.json
+__pycache__/
+*.pyc
+.DS_Store

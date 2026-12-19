@@ -1,0 +1,209 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Manu's Nakshatra — personal daily guidance &amp; kundli</title>
+<meta name="description" content="A personal Vedic astrology companion: talk-first AI guide, all 16 divisional charts, dashas, strength scores and journal. Your profile stays on your device.">
+<meta name="theme-color" content="#171233">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="icons/icon.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="icons/icon-192.png">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Fraunces:opsz,wght@9..144,500;9..144,650&family=Manrope:wght@400;500;600;700;800&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="styles.css">
+</head>
+<body>
+<div class="stars" aria-hidden="true"></div>
+<header class="topbar">
+  <div class="brand">
+    <svg class="brand-mark" viewBox="0 0 48 48" aria-hidden="true"><circle cx="24" cy="24" r="21" fill="none" stroke="currentColor" stroke-width="1.6"/><path d="M24 8 L27.5 20.5 L40 24 L27.5 27.5 L24 40 L20.5 27.5 L8 24 L20.5 20.5 Z" fill="currentColor"/></svg>
+    <div><strong>Manu's Nakshatra</strong><span id="brand-sub">Your sky, read personally</span></div>
+  </div>
+  <button id="theme-toggle" class="ghost-btn" type="button" aria-label="Toggle light and dark theme">Theme</button>
+</header>
+
+<main id="app" class="app">
+  <!-- Onboarding -->
+  <section id="screen-onboard" class="screen" aria-labelledby="onboard-title">
+    <div class="hero card">
+      <p class="eyebrow">A personal guide, not a marketplace</p>
+      <h1 id="onboard-title">Your chart. Your guide. No astrologers for hire.</h1>
+      <p class="lede">Save your birth profile once. The guide greets you each morning, reads all sixteen divisional charts, and answers with placements cited — never fear, never per-minute billing.</p>
+      <p class="privacy-note"><strong>Privacy:</strong> your profile, journal and chats are stored only in this browser on this device (localStorage). Birth details are sent to the chart engine only when you open Deep Analysis or chat, to compute your chart and reply; they are never stored in this public code or logged by the engine. Clear everything anytime from Profile.</p>
+    </div>
+    <form id="profile-form" class="card form" novalidate>
+      <h2>Your birth profile</h2>
+      <label>Name <input name="name" autocomplete="name" required maxlength="60" placeholder="Your name"></label>
+      <div class="grid2">
+        <label>Birth date <input name="birthDate" type="date" required></label>
+        <label>Birth time <input name="birthTime" type="time" value="06:00"></label>
+      </div>
+      <label class="check"><input name="timeKnown" type="checkbox" checked> I know my birth time (needed for lagna and D-charts)</label>
+      <label>Birth place <input name="birthPlace" maxlength="80" placeholder="City, Country"></label>
+      <div class="grid2">
+        <label>Latitude <input name="lat" type="number" step="0.0001" min="-90" max="90" placeholder="12.9716" required></label>
+        <label>Longitude <input name="lon" type="number" step="0.0001" min="-180" max="180" placeholder="77.5946" required></label>
+      </div>
+      <div class="grid2">
+        <label>Timezone <input name="timezone" value="Asia/Calcutta" maxlength="40"></label>
+        <label>Language
+          <select name="language"><option>English</option><option>Hindi</option><option>Tamil</option></select>
+        </label>
+      </div>
+      <fieldset><legend>Focus areas</legend><div id="focus-areas" class="chips"></div></fieldset>
+      <p id="form-error" class="error" role="alert" hidden></p>
+      <button class="primary" type="submit">Save profile &amp; meet my guide</button>
+      <button class="ghost-btn" type="button" id="sample-fill">Fill a sample profile to explore</button>
+    </form>
+  </section>
+
+  <!-- Today -->
+  <section id="screen-today" class="screen" hidden aria-labelledby="today-title">
+    <p class="eyebrow" id="today-date"></p>
+    <h1 id="today-title">Today</h1>
+    <div class="card guide-card">
+      <p class="eyebrow">Your guide speaks first</p>
+      <div id="greeting" aria-live="polite"><div class="skeleton"></div><div class="skeleton short"></div></div>
+      <div id="greeting-chips" class="chips"></div>
+      <div class="row">
+        <button class="primary" id="greeting-listen" type="button">Listen</button>
+        <button class="ghost-btn" id="greeting-refresh" type="button">New greeting</button>
+      </div>
+    </div>
+    <div class="card">
+      <h2>Check in</h2>
+      <p class="muted">One honest line for the journal. The guide reads it tomorrow.</p>
+      <div class="grid2">
+        <label>Mood (1–5) <input id="checkin-mood" type="number" min="1" max="5" value="3"></label>
+        <label>Energy (1–5) <input id="checkin-energy" type="number" min="1" max="5" value="3"></label>
+      </div>
+      <label>Note <textarea id="checkin-note" rows="2" maxlength="1000" placeholder="What is on your mind today?"></textarea></label>
+      <button class="primary" id="checkin-save" type="button">Save check-in</button>
+      <p id="checkin-status" class="muted" role="status"></p>
+    </div>
+    <div class="card" id="today-panchang"></div>
+  </section>
+
+  <!-- Ask -->
+  <section id="screen-ask" class="screen" hidden aria-labelledby="ask-title">
+    <h1 id="ask-title">Ask your guide</h1>
+    <p class="muted">An AI reflective guide grounded in your chart and journal — not a human astrologer, no guarantees. Replies cite placements where chart data is available.</p>
+    <div id="chat-log" class="chat-log" aria-live="polite"></div>
+    <p id="chat-status" class="muted" role="status"></p>
+    <form id="chat-form" class="chat-form">
+      <label class="sr-only" for="chat-input">Your question</label>
+      <textarea id="chat-input" rows="2" maxlength="2000" placeholder="Ask about career, timing, relationships…"></textarea>
+      <div class="row">
+        <button class="primary" type="submit" id="chat-send">Ask</button>
+        <button class="ghost-btn" type="button" id="chat-mic">Speak</button>
+        <button class="ghost-btn" type="button" id="chat-retry" hidden>Retry last</button>
+        <button class="ghost-btn" type="button" id="chat-clear">Clear history</button>
+      </div>
+    </form>
+  </section>
+
+  <!-- Deep Analysis -->
+  <section id="screen-deep" class="screen" hidden aria-labelledby="deep-title">
+    <h1 id="deep-title">Deep Analysis</h1>
+    <p class="muted">All sixteen divisional charts, strength scores, KP sub-lords and multi-dasha timing. Computed fact is kept separate from interpretation. Ephemeris: pyswisseph built-in Moshier (arc-second class, not NASA/JPL files).</p>
+    <details class="card" id="engine-settings">
+      <summary>Engine settings</summary>
+      <div class="grid2">
+        <label>Ayanamsa
+          <select id="set-ayanamsa">
+            <option value="lahiri">Lahiri (Chitrapaksha)</option>
+            <option value="true_chitra">True Chitra</option>
+            <option value="krishnamurti">Krishnamurti (KP)</option>
+            <option value="raman">B. V. Raman</option>
+            <option value="yukteswar">Yukteswar</option>
+          </select>
+        </label>
+        <label>Node
+          <select id="set-node"><option value="mean">Mean Rahu/Ketu</option><option value="true">True Rahu/Ketu</option></select>
+        </label>
+        <label>Dasha year
+          <select id="set-dashayear"><option value="365.25">365.25-day solar</option><option value="360">360-day Savana</option></select>
+        </label>
+        <label class="check"><input id="set-topo" type="checkbox"> Topocentric (surface) coordinates</label>
+      </div>
+      <button class="primary" id="charts-load" type="button">Compute my charts</button>
+      <p id="charts-status" class="muted" role="status"></p>
+    </details>
+    <div id="deep-results"></div>
+    <div class="card">
+      <h2>Analyse by life area</h2>
+      <p class="muted">Five-step protocol: integrity audit, three pillars, strength audit, three-witness rule, multi-dasha convergence, ashtakavarga/KP transit filter. Every conclusion cites placements.</p>
+      <div id="analysis-areas" class="chips"></div>
+      <div id="analysis-result" aria-live="polite"></div>
+    </div>
+  </section>
+
+  <!-- Panchang -->
+  <section id="screen-panchang" class="screen" hidden aria-labelledby="panchang-title">
+    <h1 id="panchang-title">Panchang</h1>
+    <div class="card" id="panchang-body"></div>
+  </section>
+
+  <!-- Tarot -->
+  <section id="screen-tarot" class="screen" hidden aria-labelledby="tarot-title">
+    <h1 id="tarot-title">Tarot</h1>
+    <p class="muted">Major arcana, drawn for reflection. Ask one clear question.</p>
+    <label>Question <input id="tarot-q" maxlength="200" placeholder="What should I focus on this week?"></label>
+    <button class="primary" id="tarot-draw" type="button">Draw three cards</button>
+    <div id="tarot-result" class="tarot-grid" aria-live="polite"></div>
+  </section>
+
+  <!-- Numbers -->
+  <section id="screen-numbers" class="screen" hidden aria-labelledby="numbers-title">
+    <h1 id="numbers-title">Numbers</h1>
+    <div class="card" id="numbers-body"></div>
+  </section>
+
+  <!-- Journal & Profile -->
+  <section id="screen-journal" class="screen" hidden aria-labelledby="journal-title">
+    <h1 id="journal-title">Journal &amp; Profile</h1>
+    <div class="card">
+      <h2>Today's entry</h2>
+      <label>Note <textarea id="journal-note" rows="3" maxlength="4000"></textarea></label>
+      <label>Gratitude <input id="journal-gratitude" maxlength="1000"></label>
+      <button class="primary" id="journal-save" type="button">Save today's entry</button>
+    </div>
+    <div id="journal-list"></div>
+    <div class="card">
+      <h2>Profile &amp; data</h2>
+      <p id="profile-summary" class="muted"></p>
+      <div class="row">
+        <button class="ghost-btn" id="profile-edit" type="button">Edit profile</button>
+        <button class="ghost-btn" id="data-export" type="button">Export my data (JSON)</button>
+        <button class="ghost-btn danger" id="data-reset" type="button">Delete everything on this device</button>
+      </div>
+    </div>
+  </section>
+
+  <footer class="footer">
+    <p>For reflection and entertainment. No medical, financial or life guarantees. Chart scores are classical model outputs, not measured predictive accuracy.</p>
+  </footer>
+</main>
+
+<nav class="tabbar" aria-label="Main">
+  <button data-nav="today" type="button">Today</button>
+  <button data-nav="ask" type="button">Ask</button>
+  <button data-nav="deep" type="button">Deep</button>
+  <button data-nav="panchang" type="button">Panchang</button>
+  <button data-nav="tarot" type="button">Tarot</button>
+  <button data-nav="numbers" type="button">Numbers</button>
+  <button data-nav="journal" type="button">Journal</button>
+</nav>
+
+<div id="chart-modal" class="modal" hidden role="dialog" aria-modal="true" aria-labelledby="modal-title">
+  <div class="modal-card">
+    <div class="row spread"><h2 id="modal-title"></h2><button class="ghost-btn" id="modal-close" type="button">Close</button></div>
+    <div id="modal-body"></div>
+  </div>
+</div>
+
+<script src="app.js"></script>
+</body>
+</html>
