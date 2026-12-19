@@ -1,5 +1,5 @@
 "use strict";
-/* Manu's Nakshatra PWA 10x — profile/journal/chat live only in localStorage.
+/* Manu ji's Astro PWA 10x — profile/journal/chat live only in localStorage.
    Chart + AI calls go to the owner's cotax backend; no keys in this code.
    New endpoints (/panchang, /compat, /chat/stream) are feature-detected with
    honest fallbacks. Computed fact / classical score / AI interpretation are
@@ -152,7 +152,7 @@ function show(name){
 $$(".tabbar button").forEach(b => b.addEventListener("click", () => show(b.dataset.nav)));
 function renderRail(){
   const el = $("#rail-summary"); if (!el) return;
-  if (!profile) { el.innerHTML = "<strong>Manu's Nakshatra</strong><br><span class='muted'>Save your profile to begin.</span>"; return; }
+  if (!profile) { el.innerHTML = "<strong>Manu ji's Astro</strong><br><span class='muted'>Save your profile to begin.</span>"; return; }
   const L = charts?.lagna, M = charts?.grahas?.Moon, cur = charts?.vimshottari?.current;
   el.innerHTML = `<strong>${esc(profile.name)}</strong><br>` +
     (L ? `<span class="muted">Lagna</span> ${esc(L.sign)} ${L.degreeInSign?.toFixed(1)}°<br>
