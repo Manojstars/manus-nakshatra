@@ -1,4 +1,8 @@
-const CACHE = "nakshatra-shell-v2";
+/* App shell only — API/data requests are never cached here.
+   Network-first so a new deploy (or a data-refresh fix) reaches the
+   user on the next launch instead of a stale cache-first shell;
+   the cached shell is only the offline fallback. */
+const CACHE = "nakshatra-shell-v6";
 const SHELL = ["./", "index.html", "styles.css", "app.js", "manifest.webmanifest", "icons/icon.svg", "icons/icon-192.png", "icons/icon-512.png"];
 self.addEventListener("install", e => {
   e.waitUntil(caches.open(CACHE).then(c => c.addAll(SHELL)).then(() => self.skipWaiting()));
@@ -11,10 +15,10 @@ self.addEventListener("fetch", e => {
   const url = new URL(e.request.url);
   if (e.request.method !== "GET" || url.origin !== self.location.origin) return; // API: network only
   e.respondWith(
-    caches.match(e.request).then(hit => hit || fetch(e.request).then(res => {
+    fetch(e.request).then(res => {
       const copy = res.clone();
       caches.open(CACHE).then(c => c.put(e.request, copy));
       return res;
-    }).catch(() => caches.match("index.html")))
+    }).catch(() => caches.match(e.request).then(hit => hit || caches.match("index.html")))
   );
 });

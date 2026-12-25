@@ -1,9 +1,12 @@
 "use strict";
-/* Manu ji's Astro PWA 10x — profile/journal/chat live only in localStorage.
-   Chart + AI calls go to the owner's cotax backend; no keys in this code.
-   New endpoints (/panchang, /compat, /chat/stream) are feature-detected with
-   honest fallbacks. Computed fact / classical score / AI interpretation are
-   kept separate; no accuracy guarantees. */
+/* Manu ji's Astro PWA — profile/journal/chat live only in localStorage.
+   All computed data (charts/deep, panchang, hora, muhurta, compat) comes
+   live from the owner's cotax backend; no keys and no personal/bundled
+   chart values in this code. Caches are keyed by profile+settings and
+   purged when the backend engineVersion changes; offline data is shown
+   only as a labelled stale copy with its fetch timestamp, never as a
+   client-side approximation. Computed fact / classical score / AI
+   interpretation are kept separate; no accuracy guarantees. */
 const API = "https://cotax.tail0f1e05.ts.net/nakshatra/api";
 const $ = (s, r=document) => r.querySelector(s);
 const $$ = (s, r=document) => [...r.querySelectorAll(s)];
@@ -13,6 +16,13 @@ const store = {
   del(k){ try{ localStorage.removeItem("nk_"+k); }catch{} }
 };
 const field = (form, name) => form.elements.namedItem(name);
+const ord = n => n + (["th","st","nd","rd"][(n%100>10&&n%100<14)?0:Math.min(n%10,4)] || "th");
+/* Production-32: search inputs re-render lists; debounce so a
+   fast typist does not re-render per keystroke. */
+const debounce = (fn, ms = 180) => {
+  let tm = null;
+  return (...args) => { clearTimeout(tm); tm = setTimeout(() => fn(...args), ms); };
+};
 const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
 const FOCUS = ["Products & career","Money","Health & energy","Relationships","Spiritual practice","Family","Learning"];
 const SIGNS = ["Aries","Taurus","Gemini","Cancer","Leo","Virgo","Libra","Scorpio","Sagittarius","Capricorn","Aquarius","Pisces"];
@@ -23,8 +33,44 @@ const ABBR = {Lagna:"La",Sun:"Su",Moon:"Mo",Mars:"Ma",Mercury:"Me",Jupiter:"Ju",
 const GRAHAS = ["Sun","Moon","Mars","Mercury","Jupiter","Venus","Saturn","Rahu","Ketu"];
 let profile = store.get("profile");
 let settings = store.get("settings", {ayanamsa:"lahiri",nodeType:"mean",dashaYearDays:365.25,topocentric:false});
-let charts = null; // loaded via settings-keyed cache below
-let panchang = null; // server panchang when endpoint is live
+let charts = null; // loaded via profile+settings+engine-keyed cache below
+let chartsMeta = null; // {fetchedAt, engineVersion} for the charts in memory
+let chartsStale = false; // true when showing a cache the engine has not re-confirmed
+let deepData = null; // /deep payload (bodies/upagrahas live here; /charts may also carry bodies)
+let deepMeta = null; // {fetchedAt, engineVersion}
+let deepStale = false;
+let deepError = null; // last /deep failure message, shown honestly in Deep
+/* Super-deep body layers (spec 2026-12-25): L0 Lagna+9 grahas always.
+   L1 upagrahas (Gu/Md + all 11), L2 modern planets and L3 extended
+   points are ALL ON by default (Manu override 2026-12-25, supersedes
+   spec D2/D3); toggles hide layers. Overlay bodies never feed
+   classical calculations (dasha/shadbala/lordship stay 9-graha). */
+let bodyLayers = (() => {
+  const saved = store.get("bodyLayers", {});
+  return {L1: saved.L1 !== false, L1All: saved.L1All !== false,
+          L2: saved.L2 !== false, L3: saved.L3 !== false};
+})();
+let panchang = null; // {date, placeKey, fetchedAt, engineVersion, data, stale}
+let engineVersion = store.get("engineVersion") || null; // last live backend version seen
+/* Today's sky is read for where the user is, not the birthplace.
+   Default: Chennai (Manu's current city); switchable on Panchang. */
+const PLACES = [
+  {name:"Chennai", lat:13.0827, lon:80.2707, timezone:"Asia/Calcutta"},
+  {name:"Bengaluru", lat:12.9716, lon:77.5946, timezone:"Asia/Calcutta"}];
+const DEFAULT_PLACE = PLACES[0];
+function currentPlace(){
+  const p = store.get("currentPlace");
+  return (p && Number.isFinite(p.lat) && Number.isFinite(p.lon) && p.name)
+    ? {...DEFAULT_PLACE, ...p} : DEFAULT_PLACE;
+}
+const placeKey = (p = currentPlace()) => [p.name, p.lat, p.lon, p.timezone].join("|");
+function fmtStamp(iso){
+  const d = new Date(iso || "");
+  if (Number.isNaN(d)) return "unknown time";
+  return new Intl.DateTimeFormat("en-IN", {day:"numeric", month:"short",
+    hour:"numeric", minute:"2-digit", timeZone: profile?.timezone || "Asia/Calcutta"}).format(d);
+}
+let lastMuhurta = null; // last muhurta result set, for share/re-render
 let lastFailed = null, chatAbort = null, voiceLoop = false;
 
 /* ---------- i18n (UI chrome; deep computed content stays English) ---------- */
@@ -78,17 +124,302 @@ const I18N = {
     heroEyebrow:"தனிப்பட்ட வழிகாட்டி, சந்தை அல்ல",heroTitle:"உங்கள் ஜாதகம். உங்கள் வழிகாட்டி.",
     heroLede:"பிறப்பு விவரத்தை ஒருமுறை சேமியுங்கள். வழிகாட்டி ஒவ்வொரு காலையும் வாழ்த்தி பதினாறு வர்க்க ஜாதகங்களையும் படிப்பார்."}
 };
+
+/* ---------- all languages: detection + locales (v1.1.0) ----------
+   Chrome for te/kn/ml/mr/bn/gu/pa/or is AI-translated (2026-12-20)
+   and needs native-speaker review before commercial release;
+   see ../android/I18N-STATUS.md. Missing keys fall back to English. */
+const LANGUAGES = [
+  {code:"en",name:"English",native:"English",locale:"en-IN"},
+  {code:"hi",name:"Hindi",native:"हिन्दी",locale:"hi-IN"},
+  {code:"ta",name:"Tamil",native:"தமிழ்",locale:"ta-IN"},
+  {code:"te",name:"Telugu",native:"తెలుగు",locale:"te-IN"},
+  {code:"kn",name:"Kannada",native:"ಕನ್ನಡ",locale:"kn-IN"},
+  {code:"ml",name:"Malayalam",native:"മലയാളം",locale:"ml-IN"},
+  {code:"mr",name:"Marathi",native:"मराठी",locale:"mr-IN"},
+  {code:"bn",name:"Bengali",native:"বাংলা",locale:"bn-IN"},
+  {code:"gu",name:"Gujarati",native:"ગુજરાતી",locale:"gu-IN"},
+  {code:"pa",name:"Punjabi",native:"ਪੰਜਾਬੀ",locale:"pa-IN"},
+  {code:"or",name:"Odia",native:"ଓଡ଼ିଆ",locale:"or-IN"}
+];
+Object.assign(I18N.English, {aiPersonal:"Share my notes with the guide",
+  aiPersonalSub:"Include journal entries, check-in notes and life events in AI chat context so answers know your life, not just your chart.",
+  aiRedaction:"Redaction: emails, phone-like numbers and long digit runs are stripped before sending. Raw birth date/time/place are never in chat context — only computed values and your current screen."});
+Object.assign(I18N.Hindi, {aiPersonal:"मेरे नोट्स मार्गदर्शक से साझा करें",
+  aiPersonalSub:"डायरी, चेक-इन नोट्स और जीवन घटनाएँ AI चैट में शामिल करें।",
+  aiRedaction:"ईमेल और फ़ोन नंबर भेजने से पहले हटा दिए जाते हैं। जन्म विवरण चैट में कभी नहीं भेजे जाते।"});
+Object.assign(I18N.Tamil, {aiPersonal:"என் குறிப்புகளை வழிகாட்டியுடன் பகிர்",
+  aiPersonalSub:"நாட்குறிப்பு, செக்-இன் குறிப்புகள், வாழ்க்கை நிகழ்வுகளை AI உரையாடலில் சேர்க்கவும்.",
+  aiRedaction:"மின்னஞ்சல், தொலைபேசி எண்கள் நீக்கப்படும். பிறப்பு விவரங்கள் உரையாடலில் அனுப்பப்படாது."});
+/* Strip labels + greeting chips + More (en/hi/ta). The other 8
+   languages fall back to English for these keys via t() until
+   native review — same structure, no missing-key breakage. */
+Object.assign(I18N.English, {more:"More",close:"Close",languageLabel:"Language",
+  themeLabel:"Toggle light and dark theme",
+  stripTithi:"Tithi",stripNakshatra:"Nakshatra",stripHora:"Hora now",stripChoghadiya:"Choghadiya",
+  stripTara:"Tara bala",stripChandra:"Chandra bala",stripPersonalDay:"Personal day",
+  stripRahuKaal:"Rahu kaal",stripMoonIn:"Moon in {sign}",stripYoga:"Yoga {yoga}",
+  stripMonth:"Month",stripYear:"Year",staleLabel:"stale",serverLabel:"server · sunrise",unavailableLabel:"unavailable",
+  chipFocus:"What should I focus on today?",chipCareer:"How is my career timing?",
+  chipPractice:"One practice for this evening?",
+  followDeeper:"Go deeper on that",followTiming:"What timing supports this?",
+  followStep:"One concrete step for tomorrow?",followAvoid:"What should I avoid?"});
+Object.assign(I18N.Hindi, {more:"और",close:"बंद करें",languageLabel:"भाषा",
+  themeLabel:"हल्का और गहरा थीम बदलें",
+  stripTithi:"तिथि",stripNakshatra:"नक्षत्र",stripHora:"अभी होरा",stripChoghadiya:"चौघड़िया",
+  stripTara:"तारा बल",stripChandra:"चंद्र बल",stripPersonalDay:"व्यक्तिगत दिन",
+  stripRahuKaal:"राहु काल",stripMoonIn:"{sign} में चंद्रमा",stripYoga:"योग {yoga}",
+  stripMonth:"माह",stripYear:"वर्ष",staleLabel:"पुराना",serverLabel:"सर्वर · सूर्योदय",unavailableLabel:"उपलब्ध नहीं",
+  chipFocus:"आज मुझे किस पर ध्यान देना चाहिए?",chipCareer:"मेरे करियर का समय कैसा है?",
+  chipPractice:"आज शाम के लिए एक अभ्यास?",
+  followDeeper:"इस पर और गहराई से बताएँ",followTiming:"कौन-सा समय इसके लिए अनुकूल है?",
+  followStep:"कल के लिए एक ठोस कदम?",followAvoid:"मुझे किससे बचना चाहिए?"});
+Object.assign(I18N.Tamil, {more:"மேலும்",close:"மூடு",languageLabel:"மொழி",
+  themeLabel:"ஒளி மற்றும் இருள் தீம் மாற்று",
+  stripTithi:"திதி",stripNakshatra:"நட்சத்திரம்",stripHora:"இப்போது ஹோரை",stripChoghadiya:"சௌகடியா",
+  stripTara:"தாரா பலம்",stripChandra:"சந்திர பலம்",stripPersonalDay:"தனிப்பட்ட நாள்",
+  stripRahuKaal:"ராகு காலம்",stripMoonIn:"{sign} இல் சந்திரன்",stripYoga:"யோகம் {yoga}",
+  stripMonth:"மாதம்",stripYear:"ஆண்டு",staleLabel:"பழையது",serverLabel:"சர்வர் · சூரிய உதயம்",unavailableLabel:"கிடைக்கவில்லை",
+  chipFocus:"இன்று நான் எதில் கவனம் செலுத்த வேண்டும்?",chipCareer:"என் தொழில் நேரம் எப்படி உள்ளது?",
+  chipPractice:"இந்த மாலைக்கு ஒரு பயிற்சி?",
+  followDeeper:"இதை ஆழமாகச் சொல்லுங்கள்",followTiming:"எந்த நேரம் இதற்கு ஆதரவு?",
+  followStep:"நாளைக்கு ஒரு உறுதியான படி?",followAvoid:"நான் எதைத் தவிர்க்க வேண்டும்?"});
+/* Muhurta Finder chrome + catalogue labels (en/hi/ta; other
+   languages fall back to English via t()). Category keys are
+   mh_<purpose id> — ids are the shared catalogue, fixed. */
+Object.assign(I18N.English, {muhurta:"Muhurta",muhurtaTitle:"Muhurta Finder",
+  muhurtaHint:"Pick what you are starting and a date range. Days are scored on tithi, vara, nakshatra, yoga and karana, personalised with your chart when a profile is saved. A good muhurta supports judgement — it never replaces it.",
+  muhurtaSearch:"Search categories",muhurtaSearchPh:"Search phone, gold, marriage…",
+  muhurtaFrom:"From date",muhurtaTo:"To date",muhurtaFind:"Find muhurta",
+  muhurtaFinding:"Scoring days…",muhurtaSelected:"Selected",muhurtaNoMatch:"No category matches that search.",
+  muhurtaScore:"Score",muhurtaBestWindows:"Best windows",muhurtaWhy:"Why this day",
+  muhurtaTop:"Top windows",muhurtaShare:"Share top windows",muhurtaCopied:"Copied — paste it anywhere.",
+  muhurtaSaved:"Saved to your readings on this device.",
+  muhurtaRangeError:"Pick a range of up to 62 days, with the end date on or after the start date.",
+  muhurtaNeedsEngine:"The muhurta engine rejected this category, so no result was faked for it. These categories are known-good:",
+  muhurtaNetwork:"Could not reach the muhurta engine. Check your connection and retry — nothing was guessed.",
+  muhurtaRetry:"Retry",muhurtaEmpty:"The engine returned no windows for that range. Try a wider range.",
+  muhurtaLimit:"Muhurta limit reached for now — try again later.",
+  muhurtaServerError:"The muhurta engine could not score that request. Adjust the dates or category and retry — nothing was guessed.",
+  muhurtaFinance:"Timing only, not financial advice. Crypto and investments can lose value; decide on your own research and risk.",
+  muhurtaHealth:"Timing only, not medical advice. Do not delay needed care to wait for a date — follow your clinician.",
+  muhurtaAvoidRahu:"Avoid rahu kaal",muhurtaAbhijit:"Abhijit",
+  mhGroup_essentials:"Essentials",mhGroup_digital:"Digital & Tech",mhGroup_money:"Money",
+  mhGroup_work:"Work",mhGroup_home:"Home",mhGroup_relationships:"Relationships",
+  mhGroup_travel:"Travel",mhGroup_learning:"Learning",mhGroup_health:"Health",
+  mhGroup_spiritual:"Spiritual",mhGroup_creative:"Creative",
+  mh_general:"General",mh_business:"Business",mh_purchase:"Purchase",
+  mh_digital_buy:"Digital buy",mh_gadget_phone_laptop:"Phone / laptop",
+  mh_software_subscription:"Software subscription",mh_domain_website_launch:"Domain / website launch",
+  mh_app_launch:"App launch",mh_online_course_buy:"Online course buy",
+  mh_crypto_signup:"Crypto / investment app signup",
+  mh_gold_jewellery:"Gold / jewellery",mh_vehicle_buy:"Vehicle buy",
+  mh_property_registration:"Property registration",mh_loan_start:"Loan start",
+  mh_investment_start:"Investment start",mh_bank_account:"Bank account",
+  mh_insurance_start:"Insurance start",
+  mh_job_joining:"Job joining",mh_interview:"Interview",
+  mh_business_registration:"Business registration",mh_shop_opening:"Shop opening",
+  mh_product_launch:"Product launch",mh_contract_signing:"Contract signing",
+  mh_first_salary_spend:"First salary spend",
+  mh_griha_pravesh:"Griha pravesh",mh_vastu_puja:"Vastu puja",
+  mh_bhoomi_puja:"Construction / bhoomi puja",mh_house_shifting:"House shifting",
+  mh_furniture_buy:"Furniture buy",
+  mh_marriage:"Marriage",mh_engagement:"Engagement",mh_first_meeting:"First meeting",
+  mh_flight_booking:"Flight booking",mh_journey_start:"Journey start",
+  mh_foreign_travel:"Foreign travel",mh_vehicle_delivery:"Vehicle delivery",
+  mh_course_start:"Course start",mh_exam:"Exam",mh_music_art_start:"Music / art start",
+  mh_treatment_start:"Treatment start",mh_fitness_start:"Fitness start",
+  mh_puja:"Puja",mh_mantra_initiation:"Mantra initiation",mh_pilgrimage:"Pilgrimage",
+  mh_video_publish:"Video publish",mh_book_launch:"Book launch",mh_recording_start:"Recording start"});
+Object.assign(I18N.Hindi, {muhurta:"मुहूर्त",muhurtaTitle:"मुहूर्त खोजक",
+  muhurtaHint:"आप क्या शुरू कर रहे हैं और तिथि-सीमा चुनें। दिन तिथि, वार, नक्षत्र, योग और करण पर मूल्यांकित होते हैं; प्रोफ़ाइल होने पर आपकी कुंडली से व्यक्तिगत भी। अच्छा मुहूर्त निर्णय का साथ देता है — उसका स्थान नहीं लेता।",
+  muhurtaSearch:"श्रेणियाँ खोजें",muhurtaSearchPh:"फ़ोन, सोना, विवाह खोजें…",
+  muhurtaFrom:"प्रारंभ तिथि",muhurtaTo:"अंतिम तिथि",muhurtaFind:"मुहूर्त खोजें",
+  muhurtaFinding:"दिनों का मूल्यांकन हो रहा है…",muhurtaSelected:"चुना गया",muhurtaNoMatch:"इस खोज से कोई श्रेणी नहीं मिली।",
+  muhurtaScore:"अंक",muhurtaBestWindows:"सर्वोत्तम समय",muhurtaWhy:"यह दिन क्यों",
+  muhurtaTop:"शीर्ष समय",muhurtaShare:"शीर्ष समय साझा करें",muhurtaCopied:"कॉपी हो गया — कहीं भी चिपकाएँ।",
+  muhurtaSaved:"इस डिवाइस पर आपकी रीडिंग में सहेजा गया।",
+  muhurtaRangeError:"अधिकतम 62 दिनों की सीमा चुनें, अंतिम तिथि प्रारंभ तिथि के बाद या उसी दिन हो।",
+  muhurtaNeedsEngine:"मुहूर्त इंजन ने इस श्रेणी को अस्वीकार किया, इसलिए कोई नकली परिणाम नहीं दिखाया गया। ये श्रेणियाँ निश्चित रूप से चलती हैं:",
+  muhurtaNetwork:"मुहूर्त इंजन से संपर्क नहीं हुआ। कनेक्शन जाँचकर फिर प्रयास करें — कुछ भी अनुमान से नहीं बनाया गया।",
+  muhurtaRetry:"फिर प्रयास करें",muhurtaEmpty:"इंजन ने इस सीमा के लिए कोई समय नहीं दिया। बड़ी सीमा आज़माएँ।",
+  muhurtaLimit:"मुहूर्त सीमा अभी पूरी हो गई है — बाद में फिर प्रयास करें।",
+  muhurtaServerError:"मुहूर्त इंजन इस अनुरोध का मूल्यांकन नहीं कर सका। तिथियाँ या श्रेणी बदलकर फिर प्रयास करें — कुछ भी अनुमान से नहीं बनाया गया।",
+  muhurtaFinance:"केवल समय-सुझाव, वित्तीय सलाह नहीं। क्रिप्टो और निवेश का मूल्य घट सकता है; अपने शोध और जोखिम से निर्णय लें।",
+  muhurtaHealth:"केवल समय-सुझाव, चिकित्सा सलाह नहीं। तिथि की प्रतीक्षा में ज़रूरी उपचार न टालें — अपने चिकित्सक की सलाह मानें।",
+  muhurtaAvoidRahu:"राहु काल से बचें",muhurtaAbhijit:"अभिजित",
+  mhGroup_essentials:"मूलभूत",mhGroup_digital:"डिजिटल और तकनीक",mhGroup_money:"धन",
+  mhGroup_work:"कार्य",mhGroup_home:"घर",mhGroup_relationships:"संबंध",
+  mhGroup_travel:"यात्रा",mhGroup_learning:"सीखना",mhGroup_health:"स्वास्थ्य",
+  mhGroup_spiritual:"आध्यात्मिक",mhGroup_creative:"रचनात्मक",
+  mh_general:"सामान्य",mh_business:"व्यापार",mh_purchase:"खरीदारी",
+  mh_digital_buy:"डिजिटल खरीदारी",mh_gadget_phone_laptop:"फ़ोन / लैपटॉप",
+  mh_software_subscription:"सॉफ़्टवेयर सदस्यता",mh_domain_website_launch:"डोमेन / वेबसाइट लॉन्च",
+  mh_app_launch:"ऐप लॉन्च",mh_online_course_buy:"ऑनलाइन कोर्स खरीदारी",
+  mh_crypto_signup:"क्रिप्टो / निवेश ऐप साइनअप",
+  mh_gold_jewellery:"सोना / गहने",mh_vehicle_buy:"वाहन खरीदारी",
+  mh_property_registration:"संपत्ति पंजीकरण",mh_loan_start:"ऋण शुरुआत",
+  mh_investment_start:"निवेश शुरुआत",mh_bank_account:"बैंक खाता",
+  mh_insurance_start:"बीमा शुरुआत",
+  mh_job_joining:"नौकरी जॉइनिंग",mh_interview:"साक्षात्कार",
+  mh_business_registration:"व्यवसाय पंजीकरण",mh_shop_opening:"दुकान उद्घाटन",
+  mh_product_launch:"उत्पाद लॉन्च",mh_contract_signing:"अनुबंध हस्ताक्षर",
+  mh_first_salary_spend:"पहला वेतन खर्च",
+  mh_griha_pravesh:"गृह प्रवेश",mh_vastu_puja:"वास्तु पूजा",
+  mh_bhoomi_puja:"निर्माण / भूमि पूजा",mh_house_shifting:"घर बदलना",
+  mh_furniture_buy:"फ़र्नीचर खरीदारी",
+  mh_marriage:"विवाह",mh_engagement:"सगाई",mh_first_meeting:"पहली मुलाकात",
+  mh_flight_booking:"उड़ान बुकिंग",mh_journey_start:"यात्रा शुरुआत",
+  mh_foreign_travel:"विदेश यात्रा",mh_vehicle_delivery:"वाहन डिलीवरी",
+  mh_course_start:"कोर्स शुरुआत",mh_exam:"परीक्षा",mh_music_art_start:"संगीत / कला शुरुआत",
+  mh_treatment_start:"उपचार शुरुआत",mh_fitness_start:"फिटनेस शुरुआत",
+  mh_puja:"पूजा",mh_mantra_initiation:"मंत्र दीक्षा",mh_pilgrimage:"तीर्थ यात्रा",
+  mh_video_publish:"वीडियो प्रकाशन",mh_book_launch:"पुस्तक लॉन्च",mh_recording_start:"रिकॉर्डिंग शुरुआत"});
+Object.assign(I18N.Tamil, {muhurta:"முகூர்த்தம்",muhurtaTitle:"முகூர்த்தம் கண்டறிதல்",
+  muhurtaHint:"நீங்கள் தொடங்குவதையும் தேதி வரம்பையும் தேர்ந்தெடுக்கவும். நாட்கள் திதி, வாரம், நட்சத்திரம், யோகம், கரணம் அடிப்படையில் மதிப்பிடப்படும்; விவரம் இருந்தால் உங்கள் ஜாதகத்துடன் தனிப்பயனாக்கப்படும். நல்ல முகூர்த்தம் முடிவுக்கு துணை — அதற்கு மாற்று அல்ல.",
+  muhurtaSearch:"வகைகளைத் தேடு",muhurtaSearchPh:"தொலைபேசி, தங்கம், திருமணம் தேடு…",
+  muhurtaFrom:"தொடக்க தேதி",muhurtaTo:"முடிவு தேதி",muhurtaFind:"முகூர்த்தம் கண்டறி",
+  muhurtaFinding:"நாட்கள் மதிப்பிடப்படுகின்றன…",muhurtaSelected:"தேர்ந்தெடுக்கப்பட்டது",muhurtaNoMatch:"இந்தத் தேடலுக்கு வகை எதுவும் இல்லை.",
+  muhurtaScore:"மதிப்பெண்",muhurtaBestWindows:"சிறந்த நேரங்கள்",muhurtaWhy:"இந்த நாள் ஏன்",
+  muhurtaTop:"முதன்மை நேரங்கள்",muhurtaShare:"முதன்மை நேரங்களைப் பகிர்",muhurtaCopied:"நகலெடுக்கப்பட்டது — எங்கும் ஒட்டவும்.",
+  muhurtaSaved:"இந்த சாதனத்தில் உங்கள் வாசிப்புகளில் சேமிக்கப்பட்டது.",
+  muhurtaRangeError:"அதிகபட்சம் 62 நாட்கள் வரம்பைத் தேர்ந்தெடுக்கவும்; முடிவு தேதி தொடக்கத்திற்குப் பிறகு இருக்க வேண்டும்.",
+  muhurtaNeedsEngine:"முகூர்த்த இயந்திரம் இந்த வகையை நிராகரித்தது, எனவே போலி முடிவு காட்டப்படவில்லை. இந்த வகைகள் உறுதியாக வேலை செய்யும்:",
+  muhurtaNetwork:"முகூர்த்த இயந்திரத்தை அடைய முடியவில்லை. இணைப்பைச் சரிபார்த்து மீண்டும் முயற்சிக்கவும் — எதுவும் யூகிக்கப்படவில்லை.",
+  muhurtaRetry:"மீண்டும் முயற்சி",muhurtaEmpty:"இந்த வரம்பிற்கு இயந்திரம் நேரங்களைத் தரவில்லை. பெரிய வரம்பை முயற்சிக்கவும்.",
+  muhurtaLimit:"முகூர்த்த வரம்பு இப்போது முடிந்தது — பின்னர் முயற்சிக்கவும்.",
+  muhurtaServerError:"முகூர்த்த இயந்திரம் இந்தக் கோரிக்கையை மதிப்பிட முடியவில்லை. தேதிகள் அல்லது வகையை மாற்றி மீண்டும் முயற்சிக்கவும் — எதுவும் யூகிக்கப்படவில்லை.",
+  muhurtaFinance:"நேர ஆலோசனை மட்டுமே, நிதி ஆலோசனை அல்ல. கிரிப்டோ மற்றும் முதலீடுகள் மதிப்பு இழக்கலாம்; உங்கள் ஆய்வு மற்றும் ஆபத்தின் அடிப்படையில் முடிவெடுக்கவும்.",
+  muhurtaHealth:"நேர ஆலோசனை மட்டுமே, மருத்துவ ஆலோசனை அல்ல. தேதிக்காக தேவையான சிகிச்சையைத் தாமதிக்காதீர்கள் — மருத்துவரின் ஆலோசனையைப் பின்பற்றவும்.",
+  muhurtaAvoidRahu:"ராகு காலத்தைத் தவிர்க்கவும்",muhurtaAbhijit:"அபிஜித்",
+  mhGroup_essentials:"அடிப்படை",mhGroup_digital:"டிஜிட்டல் & தொழில்நுட்பம்",mhGroup_money:"பணம்",
+  mhGroup_work:"வேலை",mhGroup_home:"வீடு",mhGroup_relationships:"உறவுகள்",
+  mhGroup_travel:"பயணம்",mhGroup_learning:"கற்றல்",mhGroup_health:"ஆரோக்கியம்",
+  mhGroup_spiritual:"ஆன்மிகம்",mhGroup_creative:"படைப்பு",
+  mh_general:"பொது",mh_business:"வணிகம்",mh_purchase:"வாங்குதல்",
+  mh_digital_buy:"டிஜிட்டல் வாங்குதல்",mh_gadget_phone_laptop:"தொலைபேசி / மடிக்கணினி",
+  mh_software_subscription:"மென்பொருள் சந்தா",mh_domain_website_launch:"டொமைன் / இணையதள தொடக்கம்",
+  mh_app_launch:"செயலி வெளியீடு",mh_online_course_buy:"ஆன்லைன் பாடநெறி வாங்குதல்",
+  mh_crypto_signup:"கிரிப்டோ / முதலீட்டு செயலி பதிவு",
+  mh_gold_jewellery:"தங்கம் / நகை",mh_vehicle_buy:"வாகனம் வாங்குதல்",
+  mh_property_registration:"சொத்து பதிவு",mh_loan_start:"கடன் தொடக்கம்",
+  mh_investment_start:"முதலீடு தொடக்கம்",mh_bank_account:"வங்கிக் கணக்கு",
+  mh_insurance_start:"காப்பீடு தொடக்கம்",
+  mh_job_joining:"வேலையில் சேருதல்",mh_interview:"நேர்காணல்",
+  mh_business_registration:"வணிகப் பதிவு",mh_shop_opening:"கடை திறப்பு",
+  mh_product_launch:"தயாரிப்பு வெளியீடு",mh_contract_signing:"ஒப்பந்தம் கையெழுத்து",
+  mh_first_salary_spend:"முதல் சம்பளச் செலவு",
+  mh_griha_pravesh:"கிரகப் பிரவேசம்",mh_vastu_puja:"வாஸ்து பூஜை",
+  mh_bhoomi_puja:"கட்டுமானம் / பூமி பூஜை",mh_house_shifting:"வீடு மாற்றம்",
+  mh_furniture_buy:"மரச்சாமான் வாங்குதல்",
+  mh_marriage:"திருமணம்",mh_engagement:"நிச்சயதார்த்தம்",mh_first_meeting:"முதல் சந்திப்பு",
+  mh_flight_booking:"விமான முன்பதிவு",mh_journey_start:"பயணத் தொடக்கம்",
+  mh_foreign_travel:"வெளிநாட்டுப் பயணம்",mh_vehicle_delivery:"வாகன ஒப்படைப்பு",
+  mh_course_start:"பாடநெறி தொடக்கம்",mh_exam:"தேர்வு",mh_music_art_start:"இசை / கலை தொடக்கம்",
+  mh_treatment_start:"சிகிச்சை தொடக்கம்",mh_fitness_start:"உடற்பயிற்சி தொடக்கம்",
+  mh_puja:"பூஜை",mh_mantra_initiation:"மந்திர தீட்சை",mh_pilgrimage:"புனிதப் பயணம்",
+  mh_video_publish:"காணொளி வெளியீடு",mh_book_launch:"புத்தக வெளியீடு",mh_recording_start:"பதிவு தொடக்கம்"});
+Object.assign(I18N, {"Telugu": {"today": "నేడు", "ask": "అడగండి", "deep": "లోతు", "panchang": "పంచాంగం", "matchNav": "పొంతన", "journal": "డైరీ", "listen": "వినండి", "speak": "వాయిస్ ఇన్‌పుట్", "voiceLoop": "వాయిస్ సంభాషణ", "regenerate": "మళ్ళీ చేయండి", "checkin": "చెక్-ఇన్", "mood": "మనోభావం", "energy": "శక్తి", "saveCheckin": "చెక్-ఇన్ సేవ్", "askTitle": "మీ మార్గదర్శిని అడగండి", "askHint": "మీ జాతకం గురించి అడగండి…", "deepTitle": "లోతైన విశ్లేషణ", "engine": "ఇంజిన్ సెట్టింగ్‌లు", "compatTitle": "పొంతన", "match": "పొంతన చూడండి", "weekly": "వారపు AI సమీక్ష", "lifeEvents": "జీవిత ఘటనలు", "editProfile": "జనన ప్రొఫైల్ మార్చండి", "name": "పేరు", "birthDate": "జనన తేదీ", "birthTime": "జనన సమయం", "birthPlace": "జనన స్థలం", "timeKnown": "నా జనన సమయం నాకు తెలుసు (లగ్నం, వర్గ చార్ట్‌లకు అవసరం)", "language": "భాష", "focus": "దృష్టి రంగాలు", "profileTitle": "మీ జనన ప్రొఫైల్", "saveProfile": "సేవ్ చేసి మార్గదర్శిని కలవండి", "aiPersonal": "నా నోట్స్ మార్గదర్శితో పంచుకోండి", "aiPersonalSub": "డైరీ, చెక్-ఇన్ నోట్స్, జీవిత ఘటనలు AI చాట్‌లో చేర్చండి.", "aiRedaction": "ఇమెయిల్‌లు, ఫోన్ లాంటి నంబర్లు పంపే ముందు తొలగించబడతాయి. జనన తేదీ/సమయం/స్థలం చాట్‌లో ఎప్పుడూ పంపబడవు — లెక్కించిన విలువలు మరియు ప్రస్తుత స్క్రీన్ మాత్రమే."}, "Kannada": {"today": "ಇಂದು", "ask": "ಕೇಳಿ", "deep": "ಆಳ", "panchang": "ಪಂಚಾಂಗ", "matchNav": "ಹೊಂದಾಣಿಕೆ", "journal": "ಡೈರಿ", "listen": "ಕೇಳಿ", "speak": "ಧ್ವನಿ ಇನ್‌ಪುಟ್", "voiceLoop": "ಧ್ವನಿ ಸಂಭಾಷಣೆ", "regenerate": "ಮತ್ತೆ ಮಾಡಿ", "checkin": "ಚೆಕ್-ಇನ್", "mood": "ಮನಸ್ಥಿತಿ", "energy": "ಶಕ್ತಿ", "saveCheckin": "ಚೆಕ್-ಇನ್ ಉಳಿಸಿ", "askTitle": "ನಿಮ್ಮ ಮಾರ್ಗದರ್ಶಿಯನ್ನು ಕೇಳಿ", "askHint": "ನಿಮ್ಮ ಜಾತಕದ ಬಗ್ಗೆ ಕೇಳಿ…", "deepTitle": "ಆಳವಾದ ವಿಶ್ಲೇಷಣೆ", "engine": "ಎಂಜಿನ್ ಸೆಟ್ಟಿಂಗ್‌ಗಳು", "compatTitle": "ಹೊಂದಾಣಿಕೆ", "match": "ಹೊಂದಾಣಿಕೆ ನೋಡಿ", "weekly": "ವಾರದ AI ಪರಿಶೀಲನೆ", "lifeEvents": "ಜೀವನ ಘಟನೆಗಳು", "editProfile": "ಜನ್ಮ ಪ್ರೊಫೈಲ್ ಬದಲಾಯಿಸಿ", "name": "ಹೆಸರು", "birthDate": "ಜನ್ಮ ದಿನಾಂಕ", "birthTime": "ಜನ್ಮ ಸಮಯ", "birthPlace": "ಜನ್ಮ ಸ್ಥಳ", "timeKnown": "ನನ್ನ ಜನ್ಮ ಸಮಯ ನನಗೆ ಗೊತ್ತು (ಲಗ್ನ, ವರ್ಗ ಚಾರ್ಟ್‌ಗಳಿಗೆ ಬೇಕು)", "language": "ಭಾಷೆ", "focus": "ಗಮನ ಕ್ಷೇತ್ರಗಳು", "profileTitle": "ನಿಮ್ಮ ಜನ್ಮ ಪ್ರೊಫೈಲ್", "saveProfile": "ಉಳಿಸಿ ಮಾರ್ಗದರ್ಶಿಯನ್ನು ಭೇಟಿ ಮಾಡಿ", "aiPersonal": "ನನ್ನ ಟಿಪ್ಪಣಿಗಳನ್ನು ಮಾರ್ಗದರ್ಶಿಯೊಂದಿಗೆ ಹಂಚಿಕೊಳ್ಳಿ", "aiPersonalSub": "ಡೈರಿ, ಚೆಕ್-ಇನ್ ಟಿಪ್ಪಣಿಗಳು, ಜೀವನ ಘಟನೆಗಳನ್ನು AI ಚಾಟ್‌ನಲ್ಲಿ ಸೇರಿಸಿ.", "aiRedaction": "ಇಮೇಲ್‌ಗಳು, ಫೋನ್ ಸಂಖ್ಯೆಗಳು ಕಳುಹಿಸುವ ಮೊದಲು ತೆಗೆದುಹಾಕಲಾಗುತ್ತದೆ. ಜನ್ಮ ದಿನಾಂಕ/ಸಮಯ/ಸ್ಥಳ ಚಾಟ್‌ನಲ್ಲಿ ಎಂದಿಗೂ ಕಳುಹಿಸಲಾಗುವುದಿಲ್ಲ."}, "Malayalam": {"today": "ഇന്ന്", "ask": "ചോദിക്കൂ", "deep": "ആഴം", "panchang": "പഞ്ചാംഗം", "matchNav": "പൊരുത്തം", "journal": "ഡയറി", "listen": "കേൾക്കൂ", "speak": "ശബ്ദ ഇൻപുട്ട്", "voiceLoop": "ശബ്ദ സംഭാഷണം", "regenerate": "വീണ്ടും ഉണ്ടാക്കൂ", "checkin": "ചെക്ക്-ഇൻ", "mood": "മാനസികാവസ്ഥ", "energy": "ഊർജം", "saveCheckin": "ചെക്ക്-ഇൻ സേവ്", "askTitle": "നിങ്ങളുടെ വഴികാട്ടിയോട് ചോദിക്കൂ", "askHint": "നിങ്ങളുടെ ജാതകത്തെക്കുറിച്ച് ചോദിക്കൂ…", "deepTitle": "ആഴത്തിലുള്ള വിശകലനം", "engine": "എഞ്ചിൻ ക്രമീകരണങ്ങൾ", "compatTitle": "പൊരുത്തം", "match": "പൊരുത്തം നോക്കൂ", "weekly": "ആഴ്ചതോറുമുള്ള AI അവലോകനം", "lifeEvents": "ജീവിത സംഭവങ്ങൾ", "editProfile": "ജനന പ്രൊഫൈൽ മാറ്റൂ", "name": "പേര്", "birthDate": "ജനന തീയതി", "birthTime": "ജനന സമയം", "birthPlace": "ജനന സ്ഥലം", "timeKnown": "എന്റെ ജനന സമയം എനിക്കറിയാം (ലഗ്നത്തിനും വർഗ ചാർട്ടുകൾക്കും വേണം)", "language": "ഭാഷ", "focus": "ശ്രദ്ധാ മേഖലകൾ", "profileTitle": "നിങ്ങളുടെ ജനന പ്രൊഫൈൽ", "saveProfile": "സേവ് ചെയ്ത് വഴികാട്ടിയെ കാണൂ", "aiPersonal": "എന്റെ കുറിപ്പുകൾ വഴികാട്ടിയുമായി പങ്കിടൂ", "aiPersonalSub": "ഡയറി, ചെക്ക്-ഇൻ കുറിപ്പുകൾ, ജീവിത സംഭവങ്ങൾ AI ചാറ്റിൽ ഉൾപ്പെടുത്തൂ.", "aiRedaction": "ഇമെയിലുകളും ഫോൺ നമ്പറുകളും അയയ്ക്കുന്നതിന് മുമ്പ് നീക്കം ചെയ്യും. ജനന തീയതി/സമയം/സ്ഥലം ചാറ്റിൽ ഒരിക്കലും അയയ്ക്കില്ല."}, "Marathi": {"today": "आज", "ask": "विचारा", "deep": "खोल", "panchang": "पंचांग", "matchNav": "जुळणी", "journal": "डायरी", "listen": "ऐका", "speak": "आवाज इनपुट", "voiceLoop": "आवाज संभाषण", "regenerate": "पुन्हा बनवा", "checkin": "चेक-इन", "mood": "मनस्थिती", "energy": "ऊर्जा", "saveCheckin": "चेक-इन जतन करा", "askTitle": "तुमच्या मार्गदर्शकाला विचारा", "askHint": "तुमच्या कुंडलीबद्दल विचारा…", "deepTitle": "खोल विश्लेषण", "engine": "इंजिन सेटिंग्ज", "compatTitle": "कुंडली जुळणी", "match": "जुळणी पहा", "weekly": "आठवड्याचा AI आढावा", "lifeEvents": "जीवन घटना", "editProfile": "जन्म प्रोफाइल बदला", "name": "नाव", "birthDate": "जन्म तारीख", "birthTime": "जन्म वेळ", "birthPlace": "जन्म ठिकाण", "timeKnown": "मला माझी जन्म वेळ माहीत आहे (लग्न व वर्ग चार्टसाठी आवश्यक)", "language": "भाषा", "focus": "लक्ष क्षेत्रे", "profileTitle": "तुमची जन्म प्रोफाइल", "saveProfile": "जतन करा आणि मार्गदर्शकाला भेटा", "aiPersonal": "माझ्या नोंदी मार्गदर्शकाशी शेअर करा", "aiPersonalSub": "डायरी, चेक-इन नोंदी, जीवन घटना AI चॅटमध्ये समाविष्ट करा.", "aiRedaction": "ईमेल, फोन नंबर पाठवण्यापूर्वी काढले जातात. जन्म तारीख/वेळ/ठिकाण चॅटमध्ये कधीही पाठवले जात नाही."}, "Bengali": {"today": "আজ", "ask": "জিজ্ঞাসা", "deep": "গভীর", "panchang": "পঞ্জিকা", "matchNav": "মিল", "journal": "ডায়েরি", "listen": "শুনুন", "speak": "কণ্ঠ ইনপুট", "voiceLoop": "কণ্ঠ কথোপকথন", "regenerate": "আবার তৈরি করুন", "checkin": "চেক-ইন", "mood": "মনোভাব", "energy": "শক্তি", "saveCheckin": "চেক-ইন সংরক্ষণ", "askTitle": "আপনার পথপ্রদর্শককে জিজ্ঞাসা করুন", "askHint": "আপনার কুণ্ডলী সম্পর্কে জিজ্ঞাসা করুন…", "deepTitle": "গভীর বিশ্লেষণ", "engine": "ইঞ্জিন সেটিংস", "compatTitle": "কুণ্ডলী মিল", "match": "মিল দেখুন", "weekly": "সাপ্তাহিক AI পর্যালোচনা", "lifeEvents": "জীবনের ঘটনা", "editProfile": "জন্ম প্রোফাইল বদলান", "name": "নাম", "birthDate": "জন্ম তারিখ", "birthTime": "জন্ম সময়", "birthPlace": "জন্মস্থান", "timeKnown": "আমার জন্ম সময় জানি (লগ্ন ও বর্গ চার্টের জন্য দরকার)", "language": "ভাষা", "focus": "মনোযোগের ক্ষেত্র", "profileTitle": "আপনার জন্ম প্রোফাইল", "saveProfile": "সংরক্ষণ করে পথপ্রদর্শকের সঙ্গে দেখা করুন", "aiPersonal": "আমার নোট পথপ্রদর্শকের সঙ্গে শেয়ার করুন", "aiPersonalSub": "ডায়েরি, চেক-ইন নোট, জীবনের ঘটনা AI চ্যাটে অন্তর্ভুক্ত করুন।", "aiRedaction": "ইমেল, ফোন নম্বর পাঠানোর আগে মুছে দেওয়া হয়। জন্ম তারিখ/সময়/স্থান চ্যাটে কখনও পাঠানো হয় না।"}, "Gujarati": {"today": "આજે", "ask": "પૂછો", "deep": "ઊંડું", "panchang": "પંચાંગ", "matchNav": "મેળ", "journal": "ડાયરી", "listen": "સાંભળો", "speak": "અવાજ ઇનપુટ", "voiceLoop": "અવાજ વાર્તાલાપ", "regenerate": "ફરી બનાવો", "checkin": "ચેક-ઇન", "mood": "મનોભાવ", "energy": "ઊર્જા", "saveCheckin": "ચેક-ઇન સાચવો", "askTitle": "તમારા માર્ગદર્શકને પૂછો", "askHint": "તમારી કુંડળી વિશે પૂછો…", "deepTitle": "ઊંડું વિશ્લેષણ", "engine": "એન્જિન સેટિંગ્સ", "compatTitle": "કુંડળી મેળ", "match": "મેળ જુઓ", "weekly": "અઠવાડિક AI સમીક્ષા", "lifeEvents": "જીવન ઘટનાઓ", "editProfile": "જન્મ પ્રોફાઇલ બદલો", "name": "નામ", "birthDate": "જન્મ તારીખ", "birthTime": "જન્મ સમય", "birthPlace": "જન્મ સ્થળ", "timeKnown": "મને મારો જન્મ સમય ખબર છે (લગ્ન અને વર્ગ ચાર્ટ માટે જરૂરી)", "language": "ભાષા", "focus": "ધ્યાન ક્ષેત્રો", "profileTitle": "તમારી જન્મ પ્રોફાઇલ", "saveProfile": "સાચવીને માર્ગદર્શકને મળો", "aiPersonal": "મારી નોંધો માર્ગદર્શક સાથે શેર કરો", "aiPersonalSub": "ડાયરી, ચેક-ઇન નોંધો, જીવન ઘટનાઓ AI ચેટમાં સામેલ કરો.", "aiRedaction": "ઈમેલ, ફોન નંબર મોકલતા પહેલા કાઢી નાખવામાં આવે છે. જન્મ તારીખ/સમય/સ્થળ ચેટમાં ક્યારેય મોકલાતા નથી."}, "Punjabi": {"today": "ਅੱਜ", "ask": "ਪੁੱਛੋ", "deep": "ਡੂੰਘਾ", "panchang": "ਪੰਚਾਂਗ", "matchNav": "ਮੇਲ", "journal": "ਡਾਇਰੀ", "listen": "ਸੁਣੋ", "speak": "ਆਵਾਜ਼ ਇਨਪੁਟ", "voiceLoop": "ਆਵਾਜ਼ ਗੱਲਬਾਤ", "regenerate": "ਮੁੜ ਬਣਾਓ", "checkin": "ਚੈੱਕ-ਇਨ", "mood": "ਮਨੋਭਾਵ", "energy": "ਊਰਜਾ", "saveCheckin": "ਚੈੱਕ-ਇਨ ਸੇਵ ਕਰੋ", "askTitle": "ਆਪਣੇ ਮਾਰਗਦਰਸ਼ਕ ਨੂੰ ਪੁੱਛੋ", "askHint": "ਆਪਣੀ ਕੁੰਡਲੀ ਬਾਰੇ ਪੁੱਛੋ…", "deepTitle": "ਡੂੰਘਾ ਵਿਸ਼ਲੇਸ਼ਣ", "engine": "ਇੰਜਣ ਸੈਟਿੰਗਜ਼", "compatTitle": "ਕੁੰਡਲੀ ਮੇਲ", "match": "ਮੇਲ ਵੇਖੋ", "weekly": "ਹਫਤਾਵਾਰੀ AI ਸਮੀਖਿਆ", "lifeEvents": "ਜੀਵਨ ਘਟਨਾਵਾਂ", "editProfile": "ਜਨਮ ਪ੍ਰੋਫਾਈਲ ਬਦਲੋ", "name": "ਨਾਮ", "birthDate": "ਜਨਮ ਤਾਰੀਖ", "birthTime": "ਜਨਮ ਸਮਾਂ", "birthPlace": "ਜਨਮ ਸਥਾਨ", "timeKnown": "ਮੈਨੂੰ ਆਪਣਾ ਜਨਮ ਸਮਾਂ ਪਤਾ ਹੈ (ਲਗਨ ਅਤੇ ਵਰਗ ਚਾਰਟ ਲਈ ਜ਼ਰੂਰੀ)", "language": "ਭਾਸ਼ਾ", "focus": "ਧਿਆਨ ਖੇਤਰ", "profileTitle": "ਤੁਹਾਡੀ ਜਨਮ ਪ੍ਰੋਫਾਈਲ", "saveProfile": "ਸੇਵ ਕਰਕੇ ਮਾਰਗਦਰਸ਼ਕ ਨੂੰ ਮਿਲੋ", "aiPersonal": "ਮੇਰੇ ਨੋਟ ਮਾਰਗਦਰਸ਼ਕ ਨਾਲ ਸਾਂਝੇ ਕਰੋ", "aiPersonalSub": "ਡਾਇਰੀ, ਚੈੱਕ-ਇਨ ਨੋਟ, ਜੀਵਨ ਘਟਨਾਵਾਂ AI ਚੈਟ ਵਿੱਚ ਸ਼ਾਮਲ ਕਰੋ।", "aiRedaction": "ਈਮੇਲ, ਫੋਨ ਨੰਬਰ ਭੇਜਣ ਤੋਂ ਪਹਿਲਾਂ ਹਟਾਏ ਜਾਂਦੇ ਹਨ। ਜਨਮ ਤਾਰੀਖ/ਸਮਾਂ/ਸਥਾਨ ਚੈਟ ਵਿੱਚ ਕਦੇ ਨਹੀਂ ਭੇਜਿਆ ਜਾਂਦਾ।"}, "Odia": {"today": "ଆଜି", "ask": "ପଚାରନ୍ତୁ", "deep": "ଗଭୀର", "panchang": "ପଞ୍ଜିକା", "matchNav": "ମେଳ", "journal": "ଡାଏରୀ", "listen": "ଶୁଣନ୍ତୁ", "speak": "ସ୍ୱର ଇନପୁଟ୍", "voiceLoop": "ସ୍ୱର କଥାବାର୍ତ୍ତା", "regenerate": "ପୁଣି ତିଆରି କରନ୍ତୁ", "checkin": "ଚେକ୍-ଇନ୍", "mood": "ମନୋଭାବ", "energy": "ଶକ୍ତି", "saveCheckin": "ଚେକ୍-ଇନ୍ ସେଭ୍", "askTitle": "ଆପଣଙ୍କ ମାର୍ଗଦର୍ଶକଙ୍କୁ ପଚାରନ୍ତୁ", "askHint": "ଆପଣଙ୍କ କୁଣ୍ଡଳୀ ବିଷୟରେ ପଚାରନ୍ତୁ…", "deepTitle": "ଗଭୀର ବିଶ୍ଳେଷଣ", "engine": "ଇଞ୍ଜିନ ସେଟିଂ", "compatTitle": "କୁଣ୍ଡଳୀ ମେଳ", "match": "ମେଳ ଦେଖନ୍ତୁ", "weekly": "ସାପ୍ତାହିକ AI ସମୀକ୍ଷା", "lifeEvents": "ଜୀବନ ଘଟଣା", "editProfile": "ଜନ୍ମ ପ୍ରୋଫାଇଲ୍ ବଦଳାନ୍ତୁ", "name": "ନାମ", "birthDate": "ଜନ୍ମ ତାରିଖ", "birthTime": "ଜନ୍ମ ସମୟ", "birthPlace": "ଜନ୍ମ ସ୍ଥାନ", "timeKnown": "ମୋ ଜନ୍ମ ସମୟ ମୁଁ ଜାଣେ (ଲଗ୍ନ ଓ ବର୍ଗ ଚାର୍ଟ ପାଇଁ ଦରକାର)", "language": "ଭାଷା", "focus": "ଧ୍ୟାନ କ୍ଷେତ୍ର", "profileTitle": "ଆପଣଙ୍କ ଜନ୍ମ ପ୍ରୋଫାଇଲ୍", "saveProfile": "ସେଭ୍ କରି ମାର୍ଗଦର୍ଶକଙ୍କୁ ଭେଟନ୍ତୁ", "aiPersonal": "ମୋ ନୋଟ୍ ମାର୍ଗଦର୍ଶକଙ୍କ ସହ ବାଣ୍ଟନ୍ତୁ", "aiPersonalSub": "ଡାଏରୀ, ଚେକ୍-ଇନ୍ ନୋଟ୍, ଜୀବନ ଘଟଣା AI ଚାଟ୍‌ରେ ସାମିଲ କରନ୍ତୁ।", "aiRedaction": "ଇମେଲ୍, ଫୋନ୍ ନମ୍ବର ପଠାଇବା ପୂର୍ବରୁ ହଟାଯାଏ। ଜନ୍ମ ତାରିଖ/ସମୟ/ସ୍ଥାନ ଚାଟ୍‌ରେ କେବେ ପଠାଯାଏ ନାହିଁ।"}});
+/* More/Close for the other 8 (strip/chip keys fall back to English). */
+for (const [name, more, close] of [["Telugu","మరిన్ని","మూసివేయండి"],["Kannada","ಇನ್ನಷ್ಟು","ಮುಚ್ಚಿ"],
+  ["Malayalam","കൂടുതൽ","അടയ്ക്കുക"],["Marathi","अधिक","बंद करा"],["Bengali","আরও","বন্ধ করুন"],
+  ["Gujarati","વધુ","બંધ કરો"],["Punjabi","ਹੋਰ","ਬੰਦ ਕਰੋ"],["Odia","ଅଧିକ","ବନ୍ଦ କରନ୍ତୁ"]])
+  if (I18N[name]) Object.assign(I18N[name], {more, close});
+const langInfo = name => LANGUAGES.find(l => l.name === name) || LANGUAGES[0];
+const ROMANISED = {"hi": ["mera", "meri", "mere", "mujhe", "kya", "kaise", "kab", "kahan", "kyun", "kyu", "nahi", "nahin", "hai", "hain", "hoga", "hogi", "batao", "bataiye", "chahiye", "aaj", "kal", "abhi", "bahut", "accha", "acha", "theek", "thik", "kuch", "kaam", "paisa", "shaadi", "shadi", "naukri", "kundli", "jyotish", "bhai", "kripya", "dhanyavaad", "dhanyavad", "samajh", "raha", "rahi", "karna", "karun", "karo", "hota", "hoti", "milega", "milegi", "kabhi", "phir", "lekin", "aur", "bhi", "matlab", "wala", "wali"], "ta": ["enna", "eppo", "eppadi", "epdi", "enakku", "enaku", "naan", "neenga", "neengal", "illa", "illai", "irukku", "irukkirathu", "sollunga", "sollu", "venum", "vendum", "romba", "konjam", "nalla", "nandri", "vanakkam", "aama", "aamam", "eppa", "enga", "enge", "yaaru", "yaar", "edhu", "ethu", "adhu", "idhu", "velai", "kaasu", "panam", "kalyanam", "jadagam", "jadhagam", "rasi", "palangal", "palum", "varum", "pogum", "seyyanum", "pannanum", "theriyum", "theriyadhu", "puriyala", "kudunga", "paarunga", "parunga", "sari", "seri", "iniki", "innaiku", "naalaiku", "nalaiku", "eppovum", "mudiyum"], "te": ["enti", "ela", "eppudu", "naaku", "naku", "nenu", "meeru", "ledu", "undi", "cheppandi", "cheppu", "kavali", "chaala", "chala", "konchem", "bagundi", "dhanyavadalu", "avunu", "ekkada", "evaru", "edi", "adi", "idi", "pani", "dabbu", "pelli", "jatakam", "rashi", "phalalu", "vastundi", "cheyali", "telusu", "teliyadu", "ivvandi", "chudandi", "sare", "eroju", "repu", "eppatiki", "avutundi", "jarugutundi"], "kn": ["enu", "hege", "yavaga", "nanage", "nanu", "neevu", "illa", "ide", "heli", "helu", "beku", "tumbla", "tumba", "swalpa", "chennagide", "dhanyavada", "howdu", "elli", "yaaru", "yavudu", "adu", "idu", "kelasa", "hannu", "maduve", "jataka", "rashi", "phala", "baruthe", "madabeku", "gottu", "gottilla", "kodi", "nodi", "sari", "ivattu", "naale", "aguthe", "agutte"], "ml": ["entha", "engane", "eppol", "enikku", "njan", "ningal", "illa", "undu", "parayu", "parayamo", "venam", "valare", "kurachu", "nallatha", "nanni", "athe", "evide", "aaru", "ethu", "athu", "ithu", "joli", "panam", "kalyanam", "jathakam", "rashi", "phalam", "varum", "cheyyanam", "ariyam", "ariyilla", "tharu", "nokku", "shari", "innu", "naale", "akum", "aakum"], "mr": ["kay", "kase", "kadhi", "mala", "tumhi", "nahi", "aahe", "ahe", "aahet", "sanga", "sang", "pahije", "khup", "thoda", "changla", "dhanyavad", "ho", "kuthe", "kon", "konta", "te", "he", "kaam", "paise", "lagna", "kundali", "bhavishya", "yeil", "karaycha", "mahit", "mahiti", "dya", "bagha", "barobar", "aaj", "udya", "hoil", "ghadel"], "bn": ["ki", "kemon", "kokhon", "amar", "ami", "tumi", "apni", "na", "ache", "bolun", "bolo", "chai", "khub", "ektu", "bhalo", "dhonnobad", "hya", "kothay", "ke", "konta", "seta", "eta", "kaaj", "taka", "biye", "kundoli", "rashi", "phol", "asbe", "korte", "jani", "janina", "din", "dekhun", "thik", "aaj", "kalke", "hobe", "ghotbe"], "gu": ["shu", "kem", "kyare", "mane", "hu", "tame", "nathi", "chhe", "kaho", "joiye", "bau", "thodu", "saras", "aabhar", "ha", "kya", "kon", "kayu", "te", "aa", "kaam", "paisa", "lagna", "kundli", "bhavishya", "aavse", "karvu", "khabar", "aapo", "juo", "barabar", "aaje", "kaale", "thase", "thashe"], "pa": ["ki", "kiven", "kado", "mainu", "main", "tusi", "nahi", "hai", "dasso", "chahida", "bahut", "thoda", "vadhiya", "dhannvaad", "haan", "kithe", "kaun", "kehda", "oh", "eh", "kamm", "paisa", "viah", "kundli", "bhavikh", "aavega", "karna", "pata", "deyo", "vekho", "theek", "ajj", "kall", "hovega", "hovegi"], "or": ["kana", "kemiti", "kebe", "mate", "mun", "tume", "nahin", "achhi", "kuhantu", "kuha", "darkar", "bahut", "tike", "bhala", "dhanyabad", "han", "kouthi", "kie", "keun", "seita", "eita", "kama", "tanka", "bibaha", "kundali", "rashi", "phala", "asiba", "kariba", "jani", "janini", "diantu", "dekhantu", "thik", "aji", "kali", "heba", "ghatiba"]};
+const SCRIPT_RANGES = [[0x0B80,0x0BFF,"ta"],[0x0C00,0x0C7F,"te"],[0x0C80,0x0CFF,"kn"],
+  [0x0D00,0x0D7F,"ml"],[0x0980,0x09FF,"bn"],[0x0A80,0x0AFF,"gu"],[0x0A00,0x0A7F,"pa"],
+  [0x0B00,0x0B7F,"or"]];
+const MR_WORDS = new Set(["आहे","आहेत","नाही","मला","तुम्ही","काय","कसे","कधी","माझे","माझा","आणि","पण","होईल","सांगा","कुठे","झाले","नको"]);
+const HI_WORDS = new Set(["है","हैं","नहीं","मुझे","आप","क्या","कैसे","कब","मेरा","मेरी","और","लेकिन","होगा","बताओ","कहाँ","हुआ","चाहिए"]);
+/* Detect reply language from the user's own text: script first
+   (Devanagari split Hindi/Marathi by common words), then romanised
+   common words (Hinglish/Tanglish/...), else the selected language. */
+function detectLanguage(text, fallbackName){
+  const fallback = langInfo(fallbackName || lang());
+  const trimmed = String(text || "").trim();
+  if (!trimmed) return {...fallback, style:"selected", confidence:0};
+  const counts = {}; let deva = 0, letters = 0;
+  for (const ch of trimmed) {
+    if (!/\p{L}/u.test(ch)) continue;
+    letters++;
+    const cp = ch.codePointAt(0);
+    if (cp >= 0x0900 && cp <= 0x097F) { deva++; continue; }
+    for (const [lo,hi,code] of SCRIPT_RANGES)
+      if (cp >= lo && cp <= hi) { counts[code] = (counts[code]||0)+1; break; }
+  }
+  const best = Object.entries(counts).sort((a,b)=>b[1]-a[1])[0];
+  if (best && best[1] >= 2 && best[1] >= deva) {
+    const info = LANGUAGES.find(l=>l.code===best[0]);
+    return {...info, style:"native", confidence:best[1]/Math.max(letters,1)};
+  }
+  if (deva >= 2) {
+    const words = trimmed.split(/\s+/).map(w=>w.replace(/[.,?!।]/g,""));
+    const mr = words.filter(w=>MR_WORDS.has(w)).length;
+    const hi = words.filter(w=>HI_WORDS.has(w)).length;
+    const info = LANGUAGES.find(l=>l.code===(mr>hi?"mr":"hi"));
+    return {...info, style:"native", confidence:deva/Math.max(letters,1)};
+  }
+  const words = trimmed.toLowerCase().split(/[^a-z']+/).filter(Boolean);
+  if (words.length) {
+    let bestCode = null, bestScore = 0;
+    for (const [code,set] of Object.entries(ROMANISED)) {
+      const score = words.filter(w=>set.includes(w)).length;
+      if (score > bestScore) { bestScore = score; bestCode = code; }
+    }
+    if (bestCode && (bestScore >= 2 || (words.length <= 4 && bestScore/words.length >= 0.25))) {
+      const info = LANGUAGES.find(l=>l.code===bestCode);
+      return {...info, style:"romanised", confidence:bestScore/words.length};
+    }
+  }
+  return {...fallback, style:"selected", confidence:0};
+}
+function replyHint(d){
+  if (d.style === "romanised" && d.code === "hi")
+    return "Reply in Hinglish (Hindi in Roman script, natural mix with English), mirroring the user.";
+  if (d.style === "romanised" && d.code === "ta")
+    return "Reply in Tanglish (Tamil in Roman script, natural mix with English), mirroring the user.";
+  if (d.style === "romanised")
+    return `Reply in ${d.name} written in Roman script, mirroring the user.`;
+  return `Reply in ${d.name}.`;
+}
+/* Consent: journal/check-ins/notes/life-events in AI context.
+   PWA default OFF (public/commercial surface) until the user opts in
+   via the toggle on the Ask/Journal screens. */
+const aiPersonalConsent = () => store.get("aiPersonalContext", false) === true;
+function redact(text){
+  return String(text || "")
+    .replace(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g, "[email]")
+    .replace(/(\+?\d[\d\s-]{7,}\d)/g, "[number]")
+    .replace(/\b\d{6,}\b/g, "[number]");
+}
+let lastContentScreen = "today";
+let replyLang = null; // detected language of the user's last message
+
 const lang = () => profile?.language || store.get("uiLang","English");
 const t = k => (I18N[lang()] || I18N.English)[k] || I18N.English[k] || k;
 function applyI18n(){
   $$("[data-i18n]").forEach(el => { const v = t(el.dataset.i18n); if (v) el.textContent = v; });
-  document.documentElement.lang = lang() === "Hindi" ? "hi" : lang() === "Tamil" ? "ta" : "en";
+  document.documentElement.lang = langInfo(lang()).code;
   $("#lang-toggle").value = lang();
+  $("#lang-toggle").setAttribute("aria-label", t("languageLabel"));
+  $("#theme-toggle").setAttribute("aria-label", t("themeLabel"));
+  $("#more-sheet")?.setAttribute("aria-label", t("more"));
+}
+for (const sel of [$("#lang-toggle"), document.querySelector('select[name="language"]')]) {
+  if (!sel) continue;
+  const current = sel.value;
+  sel.innerHTML = LANGUAGES.map(l =>
+    `<option value="${l.name}">${l.native}</option>`).join("");
+  if (current) sel.value = current;
 }
 $("#lang-toggle").addEventListener("change", e => {
   store.set("uiLang", e.target.value);
   if (profile) { profile.language = e.target.value; store.set("profile", profile); }
   applyI18n();
+  if (profile && currentScreen === "today") loadToday(); // strip, chips, greeting in new language
+  else if (profile) renderTodayPanels();
+  if (currentScreen === "muhurta") { renderMuhurta(); if (lastMuhurta) renderMuhurtaResults(); }
 });
 
 /* ---------- theme + starfield ---------- */
@@ -131,25 +462,54 @@ $("#theme-toggle").addEventListener("click", () =>
 })();
 
 /* ---------- navigation ---------- */
-const SCREENS = ["onboard","today","ask","deep","panchang","compat","tarot","numbers","journal"];
+const SCREENS = ["onboard","today","ask","deep","panchang","muhurta","compat","tarot","numbers","journal"];
+const MORE_SCREENS = ["muhurta","compat","tarot","numbers","journal"];
 let currentScreen = "onboard";
+function setMoreOpen(open, returnFocus = true){
+  const sheet = $("#more-sheet"), backdrop = $("#more-backdrop"), toggle = $("#more-toggle");
+  if (!sheet || !toggle) return;
+  sheet.hidden = !open; backdrop.hidden = !open;
+  toggle.setAttribute("aria-expanded", String(open));
+  if (open) $("#more-close")?.focus();
+  else if (returnFocus && document.activeElement?.closest?.("#more-sheet")) toggle.focus();
+}
+const moreIsOpen = () => !$("#more-sheet")?.hidden;
 function show(name){
   if (!profile && name !== "onboard") name = "onboard";
   currentScreen = name;
+  if (name !== "ask") lastContentScreen = name;
   SCREENS.forEach(s => { const el = $("#screen-"+s); el.hidden = s !== name;
     if (s === name) { el.style.animation = "none"; void el.offsetWidth; el.style.animation = ""; } });
-  $$(".tabbar button").forEach(b => b.setAttribute("aria-current", b.dataset.nav === name ? "page" : "false"));
+  $$("[data-nav]").forEach(b => b.setAttribute("aria-current", b.dataset.nav === name ? "page" : "false"));
+  const moreToggle = $("#more-toggle");
+  if (moreToggle) {
+    const inMore = MORE_SCREENS.includes(name);
+    moreToggle.classList.toggle("is-active", inMore);
+    if (inMore) moreToggle.setAttribute("aria-current", "page");
+    else moreToggle.removeAttribute("aria-current");
+  }
+  setMoreOpen(false, false);
   window.scrollTo({top:0});
   renderRail();
   if (name === "today") loadToday();
   if (name === "ask") renderChat();
   if (name === "panchang") renderPanchangScreen();
+  if (name === "muhurta") renderMuhurta();
   if (name === "numbers") renderNumbers();
   if (name === "journal") renderJournal();
-  if (name === "deep") { syncSettingsUI(); renderDeep(); renderRectifyEvents(); }
+  if (name === "deep") { syncSettingsUI(); renderDeep(); renderRectifyEvents();
+    checkEngine().then(() => ensureFreshData()).then(() => {
+      if (currentScreen === "deep") { renderDeep(); renderRail(); } }); }
   if (name === "compat") restoreCompat();
 }
-$$(".tabbar button").forEach(b => b.addEventListener("click", () => show(b.dataset.nav)));
+$$("[data-nav]").forEach(b => b.addEventListener("click", () => show(b.dataset.nav)));
+$("#more-toggle")?.addEventListener("click", () => setMoreOpen(!moreIsOpen()));
+$("#more-close")?.addEventListener("click", () => setMoreOpen(false));
+$("#more-backdrop")?.addEventListener("click", () => setMoreOpen(false));
+document.addEventListener("keydown", e => {
+  if (e.key === "Escape" && moreIsOpen()) setMoreOpen(false);
+});
+addEventListener("resize", () => { if (innerWidth >= 1024 && moreIsOpen()) setMoreOpen(false, false); });
 function renderRail(){
   const el = $("#rail-summary"); if (!el) return;
   if (!profile) { el.innerHTML = "<strong>Manu ji's Astro</strong><br><span class='muted'>Save your profile to begin.</span>"; return; }
@@ -157,7 +517,8 @@ function renderRail(){
   el.innerHTML = `<strong>${esc(profile.name)}</strong><br>` +
     (L ? `<span class="muted">Lagna</span> ${esc(L.sign)} ${L.degreeInSign?.toFixed(1)}°<br>
           <span class="muted">Moon</span> ${esc(M?.sign)} · ${esc(M?.nakshatra)}<br>
-          ${cur ? `<span class="muted">Dasha</span> ${esc(cur.mahadasha?.lord)}/${esc(cur.antardasha?.lord)}` : ""}`
+          ${cur ? `<span class="muted">Dasha</span> ${esc(cur.mahadasha?.lord)}/${esc(cur.antardasha?.lord)}` : ""}` +
+          (chartsStale ? `<br><span class="muted">Stale copy · ${esc(fmtStamp(chartsMeta?.fetchedAt))}</span>` : "")
        : `<span class="muted">Charts not computed yet — open Deep.</span>`);
 }
 
@@ -193,9 +554,11 @@ $("#profile-form").addEventListener("submit", e => {
     focusAreas: $$("#focus-areas .chip[aria-pressed='true']").map(c => c.textContent)
   };
   store.set("profile", profile); store.set("uiLang", profile.language);
-  charts = null; store.del("chartsCache"); store.del("greeting"); panchang = null;
+  charts = null; chartsMeta = null; chartsStale = false;
+  deepData = null; deepMeta = null; deepStale = false; deepError = null;
+  store.del("chartsCache"); store.del("deepCache"); store.del("greeting");
   applyI18n(); show("today");
-  prefetchCharts(); // warm Deep in background
+  ensureFreshData(); // warm Deep (charts + bodies) in background
 });
 function profileSummary(){
   if (!profile) return "";
@@ -203,27 +566,96 @@ function profileSummary(){
   if (charts?.lagna) s += ` Lagna ${charts.lagna.sign} ${charts.lagna.degreeInSign?.toFixed?.(1)}°, Moon ${charts.grahas?.Moon?.sign} ${charts.grahas?.Moon?.nakshatra} pada ${charts.grahas?.Moon?.pada}, Sun ${charts.grahas?.Sun?.sign}.`;
   const cur = charts?.vimshottari?.current;
   if (cur) s += ` Current dasha ${cur.mahadasha?.lord}/${cur.antardasha?.lord}.`;
-  const ev = store.get("lifeEvents", []);
-  if (ev.length) s += ` Life events: ${ev.slice(-4).map(e=>`${e.date} ${e.label}`).join("; ")}.`;
+  if (aiPersonalConsent()) {
+    const ev = store.get("lifeEvents", []);
+    if (ev.length) s += ` Life events: ${ev.slice(-4).map(e=>`${e.date} ${redact(e.label)}`).join("; ")}.`;
+  }
   return s;
 }
 function journalSummary(){
+  if (!aiPersonalConsent()) return "";
   const j = store.get("journal", []);
   const last = j.slice(-7);
   const avg = k => { const v = last.map(e=>e[k]).filter(x=>x!=null);
     return v.length ? (v.reduce((a,b)=>a+b,0)/v.length).toFixed(1) : "-"; };
   return (`7-day mood avg ${avg("mood")}, energy avg ${avg("energy")}. ` +
-    j.slice(-3).map(e => `${e.date}: ${e.note||""} ${(e.tags||[]).join(",")}`).join(" | ")).slice(0, 900);
+    j.slice(-3).map(e => `${e.date}: ${redact(e.note||"")} ${redact((e.tags||[]).join(","))}`).join(" | ")).slice(0, 900);
 }
 function todayKey(){
   return new Intl.DateTimeFormat("en-CA",{timeZone:profile?.timezone||"Asia/Calcutta"}).format(new Date());
 }
 function settingsKey(){ return [settings.ayanamsa, settings.nodeType, settings.dashaYearDays, settings.topocentric].join("|"); }
+const hashStr = str => { let h = 5381;
+  for (const ch of String(str)) h = ((h << 5) + h + ch.charCodeAt(0)) >>> 0;
+  return h.toString(36); };
+/* Fingerprint only — raw birth details are never copied into cache keys. */
+const profileKey = () => profile
+  ? hashStr([profile.birthDate, profile.birthTime, profile.lat, profile.lon, profile.timezone].join("|")) : "";
+const chartsKey = () => profileKey() + "|" + settingsKey();
+function chartsStaleReason(){
+  if (!charts) return "missing";
+  if (engineVersion && chartsMeta?.engineVersion !== engineVersion) return "engine";
+  const at = charts.computedAt || chartsMeta?.fetchedAt, d = new Date(at || "");
+  if (Number.isNaN(d)) return "undated";
+  const day = new Intl.DateTimeFormat("en-CA",
+    {timeZone: profile?.timezone || "Asia/Calcutta"}).format(d);
+  if (day !== todayKey()) return "day"; // transits/dasha-current move daily
+  if (Date.now() - d.getTime() > 12 * 3600e3) return "age";
+  return null;
+}
+const chartsFreshnessLabel = () => !charts ? ""
+  : chartsStale
+    ? `Stale/offline copy · computed ${fmtStamp(charts.computedAt || chartsMeta?.fetchedAt)} · engine ${chartsMeta?.engineVersion || charts.engineVersion || "unknown"} — reconnect to refresh.`
+    : `Live engine ${charts.engineVersion || engineVersion || ""} · computed ${fmtStamp(charts.computedAt || chartsMeta?.fetchedAt)}${charts.ephemerisMode ? " · " + charts.ephemerisMode : ""}.`;
 (function loadCachedCharts(){
   const c = store.get("chartsCache");
-  if (c?.data && c.key === settingsKey()) charts = c.data;
-  else if (c?.lagna) charts = c; // v1 cache shape
+  if (c?.data && c.key === chartsKey() && c.fetchedAt
+      && (!engineVersion || c.engineVersion === engineVersion)) {
+    charts = c.data;
+    chartsMeta = {fetchedAt: c.fetchedAt, engineVersion: c.engineVersion || null};
+    chartsStale = chartsStaleReason() !== null;
+  } else if (c) store.del("chartsCache"); // v1/unkeyed/engine-mismatched: never render
 })();
+(function loadCachedDeep(){
+  const c = store.get("deepCache");
+  if (c?.data && c.key === chartsKey() && c.fetchedAt
+      && (!engineVersion || c.engineVersion === engineVersion)) {
+    deepData = c.data;
+    deepMeta = {fetchedAt: c.fetchedAt, engineVersion: c.engineVersion || null};
+    deepStale = true; // until the live engine re-confirms it this launch
+  } else if (c) store.del("deepCache");
+})();
+/* Engine upgraded (e.g. Dhana-yoga correction, swieph_full): every derived
+   cache from another engine version is purged, except a payload that just
+   arrived from the new engine itself (keep). */
+function noteEngineVersion(v, keep){
+  if (!v || v === engineVersion) return false;
+  engineVersion = v; store.set("engineVersion", v);
+  if (keep !== "charts" && chartsMeta?.engineVersion !== v) {
+    charts = null; chartsMeta = null; chartsStale = false; store.del("chartsCache");
+  }
+  if (keep !== "deep" && deepMeta?.engineVersion !== v) {
+    deepData = null; deepMeta = null; deepStale = false; store.del("deepCache");
+  }
+  const g = store.get("greeting");
+  if (keep !== "greeting" && g && g.engineVersion !== v) store.del("greeting");
+  const pc = store.get("panchangCache");
+  if (keep !== "panchang" && pc && pc.engineVersion !== v) {
+    panchang = null; store.del("panchangCache");
+  }
+  return true;
+}
+async function checkEngine(){
+  try {
+    const ctl = new AbortController(), tm = setTimeout(() => ctl.abort(), 8000);
+    const r = await fetch(API + "/health", {signal: ctl.signal});
+    clearTimeout(tm);
+    if (!r.ok) return null;
+    const d = await r.json().catch(() => ({}));
+    noteEngineVersion(d.engineVersion);
+    return d;
+  } catch { return null; } // offline: stale labels carry the honesty
+}
 
 /* ---------- API ---------- */
 async function apiPost(path, body, timeoutMs = 60000){
@@ -234,58 +666,131 @@ async function apiPost(path, body, timeoutMs = 60000){
       body: JSON.stringify(body), signal: ctl.signal});
     const data = await r.json().catch(() => ({}));
     if (!r.ok) { const e = new Error(data.error || ("HTTP " + r.status)); e.status = r.status; throw e; }
+    noteEngineVersion(data?.engineVersion,
+      path === "/charts" ? "charts" : path === "/deep" ? "deep"
+      : path === "/panchang" ? "panchang" : undefined);
     return data;
   } finally { clearTimeout(tm); }
 }
-function chatContext(){
-  const p = panchangData();
-  return {profileSummary: profileSummary(),
-    todaySummary: `Date ${todayKey()}. ${p.paksha} ${p.tithi}, Moon in ${p.moonSign}, hora ${horaNow().lord}. Personal day ${personalNumbers().day}.`,
-    journalSummary: journalSummary(), language: lang()};
+/* Summary of what is on the current screen, from the same computed
+   data the screen renders. Computed values only — never raw birth
+   date/time/place or coordinates. */
+function visibleSummary(screen){
+  const scr = screen || (currentScreen === "ask" ? lastContentScreen : currentScreen);
+  const parts = [`Screen: ${scr}.`];
+  try {
+    const h = horaNow();
+    if (h?.lord && !h.unavailable) parts.push(`Current hora (${currentPlace().name}${h.stale ? ", stale copy" : ""}): ${h.lord}${h.end ? ` till ${h.end}` : ""}.`);
+  } catch {}
+  if (["today","panchang","ask"].includes(scr)) {
+    try {
+      const p = panchangData();
+      const bits = [p.paksha && p.tithi ? `${p.paksha} ${p.tithi} tithi` : "",
+        p.nakshatra ? `nakshatra ${p.nakshatra}` : "",
+        p.yoga ? `yoga ${p.yoga}` : "", p.karana ? `karana ${p.karana}` : "",
+        p.moonSign ? `Moon in ${p.moonSign}` : ""].filter(Boolean);
+      if (bits.length) parts.push(p.server
+        ? `Panchang shown (server, sunrise convention — use these values verbatim): ${bits.join(", ")}.`
+        : `Panchang unavailable from server — do not assert tithi/nakshatra.`);
+      const w = dayWindows();
+      if (w.rahuKaal) parts.push(`Rahu kaal shown${w.stale ? " (stale copy)" : ""}: ${w.rahuKaal}.`);
+    } catch {}
+  }
+  if (["today","deep","compat","ask"].includes(scr) && charts?.lagna) {
+    const L = charts.lagna, M = charts.grahas?.Moon, cur = charts.vimshottari?.current;
+    parts.push(`Lagna ${L.sign} ${L.degreeInSign?.toFixed?.(1)}°, Moon ${M?.sign} ${M?.nakshatra} pada ${M?.pada}.`);
+    if (cur) parts.push(`Dasha ${cur.mahadasha?.lord}/${cur.antardasha?.lord}.`);
+    if (scr === "deep") {
+      const placements = GRAHAS.map(g => charts.grahas?.[g])
+        .map((g,i) => g ? `${GRAHAS[i]} ${g.sign} house ${g.house}` : "").filter(Boolean);
+      if (placements.length) parts.push(`Grahas shown: ${placements.join(", ")}.`);
+      const tier1 = normalizeBodies().layers.L1
+        .filter(b => b.code === "Gu" || b.code === "Md");
+      if (tier1.length) parts.push("Upagrahas shown on chart: " +
+        tier1.map(b => `${b.code} ${b.name} ${b.sign} house ${b.house}`).join(", ") + ".");
+      if (charts.divisionalCharts) parts.push("Divisional charts on screen: D1-D60 (16 vargas).");
+    }
+  }
+  if (scr === "journal")
+    parts.push("Journal screen: entries, mood/energy trend and life events visible to the user (contents shared only with consent).");
+  if (scr === "tarot") parts.push("Tarot screen: card spread.");
+  if (scr === "numbers") parts.push("Numbers screen: personal day/month/year numbers.");
+  if (scr === "compat") parts.push("Compatibility screen: Ashtakoota matching.");
+  if (scr === "muhurta") {
+    parts.push("Muhurta Finder screen: category picker and date-range scoring.");
+    const top = lastMuhurta?.windows?.[0];
+    if (top) parts.push(`Top muhurta shown for ${lastMuhurta.purpose}: ${top.date}` +
+      `${top.vara ? " " + mhField(top.vara) : ""}, score ${top.score ?? "—"}` +
+      `${mhField(top.tithi) ? ", " + mhField(top.tithi) : ""}` +
+      `${mhField(top.nakshatra) ? ", " + mhField(top.nakshatra) : ""} (engine values, verbatim).`);
+  }
+  return parts.join(" ").slice(0, 1400);
 }
-async function fetchPanchang(){
-  if (!profile) return null;
-  if (panchang?.date === todayKey()) return panchang.data;
-  try{
+function chatContext(userText){
+  const p = panchangData();
+  const detected = detectLanguage(userText || "");
+  if (userText) replyLang = detected;
+  const screen = currentScreen;
+  const contextScreen = screen === "ask" ? lastContentScreen : screen;
+  return {profileSummary: profileSummary(),
+    todaySummary: p.server
+      ? `Date ${todayKey()}. Place ${p.place}. Tithi (server panchang, sunrise convention — verbatim${p.stale ? ", stale copy fetched " + fmtStamp(p.fetchedAt) : ""}): ${p.paksha} ${p.tithi}. Nakshatra (server): ${p.nakshatra}. Moon sign at sunrise: ${p.moonSign}. Hora ${horaNow().lord}. Personal day ${personalNumbers().day}.`
+      : `Date ${todayKey()}. Place ${currentPlace().name}. Panchang unavailable from server — do not assert tithi/nakshatra/hora. Personal day ${personalNumbers().day}.`,
+    journalSummary: journalSummary(),
+    screen, contextScreen, visibleSummary: visibleSummary(contextScreen),
+    personalContextIncluded: aiPersonalConsent(),
+    language: detected.name, selectedLanguage: lang(),
+    replyLanguage: detected.name, replyLanguageHint: replyHint(detected),
+    detectedLanguage: {code: detected.code, name: detected.name,
+      locale: detected.locale, style: detected.style,
+      confidence: detected.confidence}};
+}
+/* Chat request body: context plus screen/visibleSummary/language
+   mirrored at top level for backends that read them there. Additive;
+   older backends ignore unknown fields. */
+function chatBody(history, userText){
+  const context = chatContext(userText);
+  return {mode:"chat", messages:history, context,
+    screen: context.screen, visibleSummary: context.visibleSummary,
+    detectedLanguage: context.detectedLanguage,
+    replyLanguage: context.replyLanguage};
+}
+async function fetchPanchang(force = false){
+  const place = currentPlace(), key = placeKey(place);
+  if (!force && panchang?.date === todayKey() && panchang.placeKey === key
+      && !panchang.stale
+      && Date.now() - Date.parse(panchang.fetchedAt || 0) < 30 * 60e3)
+    return panchang.data;
+  try {
     const d = await apiPost("/panchang",
-      {date: todayKey(), lat: profile.lat, lon: profile.lon, timezone: profile.timezone}, 20000);
-    panchang = {date: todayKey(), data: d};
+      {date: todayKey(), lat: place.lat, lon: place.lon, timezone: place.timezone}, 10000);
+    panchang = {date: todayKey(), placeKey: key, fetchedAt: new Date().toISOString(),
+      engineVersion: d.engineVersion || engineVersion, data: d, stale: false};
+    store.set("panchangCache", panchang);
     return d;
-  }catch{ return null; } // endpoint may not be live yet — client approx is labelled
+  } catch {
+    const c = store.get("panchangCache");
+    if (c?.data && c.date === todayKey() && c.placeKey === key
+        && (!engineVersion || c.engineVersion === engineVersion)) {
+      panchang = {...c, stale: true}; // offline: same-day copy, labelled stale
+      return c.data;
+    }
+    panchang = null;
+    return null; // honest unavailable state — never approximated on device
+  }
+}
+function restorePanchangCache(){
+  const c = store.get("panchangCache");
+  if (c?.data && c.date === todayKey() && c.placeKey === placeKey()
+      && (!engineVersion || c.engineVersion === engineVersion))
+    panchang = {...c, stale: true};
 }
 
-/* ---------- panchang: server when live, labelled client approximation ---------- */
-const TITHIS = ["Pratipada","Dwitiya","Tritiya","Chaturthi","Panchami","Shashthi","Saptami","Ashtami",
-  "Navami","Dashami","Ekadashi","Dwadashi","Trayodashi","Chaturdashi","Purnima","Pratipada","Dwitiya","Tritiya",
-  "Chaturthi","Panchami","Shashthi","Saptami","Ashtami","Navami","Dashami","Ekadashi","Dwadashi","Trayodashi",
-  "Chaturdashi","Amavasya"];
-const YOGAS = ["Vishkumbha","Priti","Ayushman","Saubhagya","Shobhana","Atiganda","Sukarma","Dhriti","Shula",
-"Ganda","Vriddhi","Dhruva","Vyaghata","Harshana","Vajra","Siddhi","Vyatipata","Variyana","Parigha","Shiva",
-"Siddha","Sadhya","Shubha","Shukla","Brahma","Indra","Vaidhriti"];
-const KARANAS = ["Bava","Balava","Kaulava","Taitila","Gara","Vanija","Vishti"];
+/* ---------- panchang: server only (single source of truth) ---------- */
 const VARA = ["Sunday","Monday","Tuesday","Wednesday","Thursday","Friday","Saturday"];
 const VARA_LORD = ["Sun","Moon","Mars","Mercury","Jupiter","Venus","Saturn"];
-const HORA_SEQ = ["Sun","Venus","Mercury","Moon","Saturn","Jupiter","Mars"]; // Chaldean order
-const CHOG_DAY = {0:["Udveg","Char","Labh","Amrit","Kaal","Shubh","Rog","Udveg"],
- 1:["Amrit","Kaal","Shubh","Rog","Udveg","Char","Labh","Amrit"],
- 2:["Rog","Udveg","Char","Labh","Amrit","Kaal","Shubh","Rog"],
- 3:["Labh","Amrit","Kaal","Shubh","Rog","Udveg","Char","Labh"],
- 4:["Shubh","Rog","Udveg","Char","Labh","Amrit","Kaal","Shubh"],
- 5:["Char","Labh","Amrit","Kaal","Shubh","Rog","Udveg","Char"],
- 6:["Kaal","Shubh","Rog","Udveg","Char","Labh","Amrit","Kaal"]};
-const CHOG_NIGHT = {0:["Shubh","Amrit","Char","Rog","Kaal","Labh","Udveg","Shubh"],
- 1:["Char","Rog","Kaal","Labh","Udveg","Shubh","Amrit","Char"],
- 2:["Kaal","Labh","Udveg","Shubh","Amrit","Char","Rog","Kaal"],
- 3:["Udveg","Shubh","Amrit","Char","Rog","Kaal","Labh","Udveg"],
- 4:["Amrit","Char","Rog","Kaal","Labh","Udveg","Shubh","Amrit"],
- 5:["Rog","Kaal","Labh","Udveg","Shubh","Amrit","Char","Rog"],
- 6:["Labh","Udveg","Shubh","Amrit","Char","Rog","Kaal","Labh"]};
 const CHOG_QUALITY = {Amrit:"good",Shubh:"good",Labh:"good",Char:"good",Rog:"warn",Kaal:"bad",Udveg:"warn"};
 const norm360 = x => ((x % 360) + 360) % 360;
-function meanLongitudes(date){
-  const d = (date - Date.UTC(2000,0,1,12)) / 864e5;
-  return {sun: norm360(280.460 + 0.9856474*d), moon: norm360(218.316 + 13.176396*d)};
-}
 function localNowParts(){
   const tz = profile?.timezone || "Asia/Calcutta";
   const parts = Object.fromEntries(new Intl.DateTimeFormat("en-GB",
@@ -306,10 +811,16 @@ function fmtTime(v){
     timeZone: profile?.timezone || "Asia/Calcutta"}).format(d);
 }
 function panchangData(){
-  const srv = panchang?.date === todayKey() ? panchang.data : null;
+  const place = currentPlace();
+  const srv = (panchang?.date === todayKey() && panchang.placeKey === placeKey(place))
+    ? panchang.data : null;
   if (srv && (srv.tithi || srv.panchang)) {
-    const p = srv.panchang || srv;
-    return {server:true, source:"engine (server panchang, sunrise convention)",
+    const p = srv.panchang || srv, stale = !!panchang.stale;
+    return {server:true, stale, fetchedAt: panchang.fetchedAt, place: place.name,
+      engineVersion: panchang.engineVersion || srv.engineVersion || null,
+      source: stale
+        ? `stale server panchang for ${place.name} · fetched ${fmtStamp(panchang.fetchedAt)} · engine ${panchang.engineVersion || "unknown"}`
+        : `engine ${srv.engineVersion || engineVersion || ""} (server panchang, ${place.name}, sunrise convention)`,
       paksha: p.tithi?.paksha || p.paksha || "", tithi: p.tithi?.name || p.tithi || "",
       nakshatra: p.nakshatra?.name || p.nakshatra || "", yoga: p.yoga?.name || p.yoga || "",
       karana: p.karana?.name || p.karana || "",
@@ -317,86 +828,78 @@ function panchangData(){
       moonSign: p.moonSignAtSunrise || p.moonSign || "",
       sunSign: p.sunSignAtSunrise || p.sunSign || "", raw: srv};
   }
-  const t = charts?.transits?.grahas;
-  let sun, moon, source;
-  if (t?.Sun && t?.Moon) { sun = t.Sun.longitude; moon = t.Moon.longitude; source = "engine transits"; }
-  else { const m = meanLongitudes(new Date());
-    const ay = 24.1; sun = norm360(m.sun - ay); moon = norm360(m.moon - ay);
-    source = "client approximation (mean longitudes)"; }
-  const elong = norm360(moon - sun);
-  const tithiIdx = Math.floor(elong / 12);
-  const karanaIdx = Math.floor(elong / 6);
-  const karana = karanaIdx === 0 ? "Kimstughna" : karanaIdx >= 57
-    ? ["Shakuni","Chatushpada","Naga"][karanaIdx-57] : KARANAS[(karanaIdx-1) % 7];
-  return {server:false, source, paksha: tithiIdx < 15 ? "Shukla" : "Krishna",
-    tithi: TITHIS[tithiIdx], nakshatra: NAKSHATRAS[Math.floor(moon / (360/27))],
-    yoga: YOGAS[Math.floor(norm360(sun+moon) / (360/27))], karana,
-    vara: VARA[localNowParts().weekday],
-    moonSign: SIGNS[Math.floor(moon/30)], sunSign: SIGNS[Math.floor(sun/30)],
-    moonLon: moon, sunLon: sun};
+  // Single source of truth: panchang elements come only from the server.
+  // No client recomputation — absent server data is "unavailable", and a
+  // same-day offline copy is labelled stale with its fetch timestamp.
+  return {server:false, unavailable:true, stale:false, place: place.name,
+    source:`server panchang for ${place.name} unavailable — not approximated on device`,
+    paksha:"", tithi:"—", nakshatra:"", yoga:"", karana:"",
+    vara: VARA[localNowParts().weekday], moonSign:"—", sunSign:"—"};
 }
-/* Approx windows from a 6:00–18:00 solar day when server data is absent. */
+const serverPanchang = () =>
+  (panchang?.date === todayKey() && panchang.placeKey === placeKey()) ? panchang : null;
+/* Day windows: server values only; unavailable (never 6 AM–6 PM guesses). */
 function dayWindows(){
-  const srv = panchang?.date === todayKey() ? panchang.data : null;
+  const rec = serverPanchang(), srv = rec?.data;
   const pick = (...keys) => { for (const k of keys) { const v = srv?.[k] ?? srv?.windows?.[k];
     if (v) return typeof v === "object" ? `${fmtTime(v.start)} – ${fmtTime(v.end)}` : fmtTime(v); } return null; };
   if (srv) {
     const w = {sunrise: pick("sunrise"), sunset: pick("sunset"), rahuKaal: pick("rahuKaal","rahu_kaal"),
       yamaganda: pick("yamaganda"), gulika: pick("gulika"), abhijit: pick("abhijit","abhijitMuhurta")};
-    if (Object.values(w).some(Boolean)) return {...w, approx:false};
+    if (Object.values(w).some(Boolean)) return {...w, stale: !!rec.stale, fetchedAt: rec.fetchedAt};
   }
-  const wd = localNowParts().weekday, seg = 720/8; // eighth of approx day
-  const slot = n => `${fmtMin(360 + (n-1)*seg)} – ${fmtMin(360 + n*seg)}`;
-  const rahu = [8,2,7,5,6,4,3][wd], yama = [5,4,3,2,1,7,6][wd], gulika = [7,6,5,4,3,2,1][wd];
-  return {sunrise:"~6:00 AM", sunset:"~6:00 PM", rahuKaal: slot(rahu), yamaganda: slot(yama),
-          gulika: slot(gulika), abhijit: `${fmtMin(714)} – ${fmtMin(762)}`, approx:true};
+  return {sunrise:null, sunset:null, rahuKaal:null, yamaganda:null, gulika:null,
+          abhijit:null, unavailable:true, stale:false};
 }
+const slotNow = (arr, now = Date.now()) => arr.find(x => {
+  const a = Date.parse(x.rawStart || ""), b = Date.parse(x.rawEnd || "");
+  return !Number.isNaN(a) && !Number.isNaN(b) && now >= a && now < b;
+});
 function horaTable(){
-  const srv = panchang?.date === todayKey() ? panchang.data : null;
-  const arr = srv?.hora || srv?.horas;
-  if (Array.isArray(arr) && arr.length) return arr.map((h,i) => ({
-    lord: h.lord || h.name || String(h), start: fmtTime(h.start), end: fmtTime(h.end),
-    idx:i, isCurrent: !!h.isCurrent}));
-  const wd = localNowParts().weekday;
-  const start = HORA_SEQ.indexOf(VARA_LORD[wd]);
-  return Array.from({length:24}, (_,i) => ({
-    lord: HORA_SEQ[(start+i) % 7], start: fmtMin(360 + i*60), end: fmtMin(420 + i*60), idx:i, approx:true}));
+  const rec = serverPanchang(), arr = rec?.data?.hora || rec?.data?.horas;
+  if (!Array.isArray(arr) || !arr.length) return [];
+  const now = Date.now();
+  return arr.map((h,i) => {
+    const a = Date.parse(h.start || ""), b = Date.parse(h.end || "");
+    return {lord: h.lord || h.name || String(h), start: fmtTime(h.start), end: fmtTime(h.end),
+      rawStart: h.start, rawEnd: h.end, idx:i, stale: !!rec.stale,
+      isCurrent: (!Number.isNaN(a) && !Number.isNaN(b)) ? (now >= a && now < b) : !!h.isCurrent};
+  });
 }
 function horaNow(){
-  const table0 = horaTable();
-  const cur = table0.find(h => h.isCurrent);
-  if (cur) return cur;
-  const {minutes} = localNowParts();
-  const idx = Math.floor(((minutes - 360) % 1440 + 1440) % 1440 / 60);
   const table = horaTable();
-  return table[idx] || {lord: VARA_LORD[localNowParts().weekday], idx};
+  // Recompute "current" from the server slot times, so a copy fetched
+  // hours ago (or restored offline) still names the right hora.
+  const cur = slotNow(table) || table.find(h => h.isCurrent);
+  if (cur) return cur;
+  return {lord:"—", start:"", end:"", unavailable:true, stale: !!serverPanchang()?.stale};
 }
 function choghadiyaTable(){
-  const srv = panchang?.date === todayKey() ? panchang.data : null;
+  const rec = serverPanchang(), srv = rec?.data;
   const norm = a => Array.isArray(a) ? a.map((c,i) => ({name: c.name || String(c),
-    start: fmtTime(c.start), end: fmtTime(c.end), idx:i, isCurrent: !!c.isCurrent,
-    quality: c.quality || ""})) : null;
-  const sd = norm(srv?.choghadiya?.day || srv?.choghadiyaDay), sn = norm(srv?.choghadiya?.night || srv?.choghadiyaNight);
-  if (sd?.length) return {day: sd, night: sn || [], approx:false};
-  const wd = localNowParts().weekday;
-  const mk = (names, base) => names.map((name,i) => ({name,
-    start: fmtMin(base + i*90), end: fmtMin(base + (i+1)*90), idx:i}));
-  return {day: mk(CHOG_DAY[wd], 360), night: mk(CHOG_NIGHT[wd], 1080), approx:true};
+    start: fmtTime(c.start), end: fmtTime(c.end), rawStart: c.start, rawEnd: c.end,
+    idx:i, isCurrent: !!c.isCurrent, quality: c.quality || ""})) : null;
+  const sd = norm(srv?.choghadiya?.day || srv?.choghadiyaDay),
+        sn = norm(srv?.choghadiya?.night || srv?.choghadiyaNight);
+  if (sd?.length) return {day: sd, night: sn || [], stale: !!rec.stale};
+  return {day: [], night: [], unavailable:true, stale:false};
 }
 function currentChoghadiya(){
-  const {day, night} = choghadiyaTable();
-  const cd = day.find(c => c.isCurrent); if (cd) return {...cd, when:"day"};
-  const cn = night.find(c => c.isCurrent); if (cn) return {...cn, when:"night"};
-  const {minutes} = localNowParts();
-  if (minutes >= 360 && minutes < 1080) return {...day[Math.floor((minutes-360)/90)], when:"day"};
-  const m = minutes >= 1080 ? minutes-1080 : minutes+360;
-  return {...night[Math.floor(m/90) % 8], when:"night"};
+  const {day, night, stale, unavailable} = choghadiyaTable();
+  if (unavailable) return {name:"—", start:"", end:"", unavailable:true, stale:false};
+  const cd = slotNow(day), cn = slotNow(night);
+  if (cd) return {...cd, when:"day", stale};
+  if (cn) return {...cn, when:"night", stale};
+  const fd = day.find(c => c.isCurrent), fn = night.find(c => c.isCurrent);
+  if (fd) return {...fd, when:"day", stale};
+  if (fn) return {...fn, when:"night", stale};
+  return {name:"—", start:"", end:"", unavailable:true, stale};
 }
 function taraChandra(){
   const tb = charts?.transitBala;
   if (tb?.taraBala) return {tara: `${tb.taraBala.name} (${tb.taraBala.tara})`,
     taraGood: !!tb.taraBala.favourable,
-    chandra: `Moon in ${tb.chandraBala?.houseFromNatalMoon}th from natal Moon`,
+    chandra: `Moon in ${ord(tb.chandraBala?.houseFromNatalMoon)} from natal Moon`,
     chandraGood: !!tb.chandraBala?.favourable, source:"engine"};
   const srv = charts?.today || charts?.taraBala || charts?.bala;
   if (srv?.taraBala || srv?.tara) return {tara: srv.taraBala || srv.tara,
@@ -410,7 +913,7 @@ function taraChandra(){
   const tara = taraNames[(count-1) % 9];
   const house = ((transitMoon.signIndex - natalMoon.signIndex + 12) % 12) + 1;
   return {tara: `${tara} (${count})`, taraGood: [2,4,6,8,9].includes(((count-1)%9)+1),
-    chandra: `Moon in ${house}th from natal Moon`, chandraGood: [1,3,6,7,10,11].includes(house),
+    chandra: `Moon in ${ord(house)} from natal Moon`, chandraGood: [1,3,6,7,10,11].includes(house),
     source:"computed from engine transits"};
 }
 
@@ -463,17 +966,41 @@ let greetingText = "";
 async function loadToday(force = false){
   $("#today-date").textContent = new Intl.DateTimeFormat("en-IN",
     {weekday:"long", day:"numeric", month:"long", year:"numeric", timeZone: profile?.timezone || "Asia/Calcutta"}).format(new Date());
-  renderTodayPanels();
+  renderTodayPanels(); // stale-labelled copy (if any) until live data lands
   renderPanchangInto($("#today-panchang"), true);
-  fetchPanchang().then(d => { if (d && currentScreen === "today") { renderTodayPanels();
-    renderPanchangInto($("#today-panchang"), true); } });
-  if (!charts) prefetchCharts().then(() => { if (currentScreen === "today") renderTodayPanels(); });
+  const serverPanchang = checkEngine().then(() => fetchPanchang()).then(d => {
+    if (currentScreen === "today") { renderTodayPanels();
+      renderPanchangInto($("#today-panchang"), true); }
+    return d;
+  });
+  ensureFreshCharts().then(() => {
+    if (currentScreen === "today") { renderTodayPanels(); renderRail(); } });
   const cached = store.get("greeting");
-  if (!force && cached?.date === todayKey() && cached?.lang === lang()) { setGreeting(cached.text); return; }
+  if (!force && cached?.date === todayKey() && cached?.lang === lang()
+      && cached?.profileKey === profileKey()
+      && (!engineVersion || cached?.engineVersion === engineVersion)) {
+    setGreeting(cached.text);
+    // Regenerate once live data lands if the cached greeting was made
+    // without the server tithi, for another place, or on an old engine.
+    serverPanchang.then(d => {
+      if (!d || currentScreen !== "today") return;
+      const sp = panchangData();
+      if ((sp.server && cached.serverTithi !== `${sp.paksha} ${sp.tithi}`)
+          || cached.placeKey !== placeKey()
+          || (engineVersion && cached.engineVersion !== engineVersion)) loadToday(true);
+    });
+    return;
+  }
   $("#greeting").innerHTML = '<div class="skeleton"></div><div class="skeleton short"></div>';
+  await serverPanchang; // greeting context must carry server tithi/nakshatra when available
   try{
     const d = await apiPost("/chat", {mode:"greeting", messages:[], context: chatContext()});
-    setGreeting(d.reply); store.set("greeting", {date: todayKey(), text: d.reply, lang: lang()});
+    setGreeting(d.reply);
+    const sp = panchangData();
+    store.set("greeting", {date: todayKey(), text: d.reply, lang: lang(),
+      profileKey: profileKey(), placeKey: placeKey(),
+      engineVersion: engineVersion || sp.engineVersion || null,
+      serverTithi: sp.server ? `${sp.paksha} ${sp.tithi}` : null});
   }catch(e){
     $("#greeting").innerHTML = `<p>${e.status === 429
       ? "Your guide is resting — today's message limit is reached. Your chart and journal still work."
@@ -487,16 +1014,27 @@ function renderTodayPanels(){
   const nums = personalNumbers(), w = dayWindows();
   const item = (label, val, sub="", cls="") =>
     `<div class="strip-item ${cls}"><span>${esc(label)}</span><strong>${esc(val)}</strong>${sub?`<small>${esc(sub)}</small>`:""}</div>`;
+  const sourceLabel = p.server
+    ? (p.stale ? `${t("staleLabel")} · ${fmtStamp(p.fetchedAt)}` : `${t("serverLabel")} · ${p.place}`)
+    : t("unavailableLabel");
+  const staleSuffix = a => a ? ` · ${t("staleLabel")}` : "";
   strip.innerHTML =
-    item(p.vara, `${p.paksha} ${p.tithi}`, `Moon in ${p.moonSign}`) +
-    item("Nakshatra", p.nakshatra || "—", p.yoga ? `Yoga ${p.yoga}` : "") +
-    item("Hora now", hora.lord, hora.start ? `${hora.start} – ${hora.end}` : "") +
-    item("Choghadiya", chog.name || "—", chog.start ? `${chog.start} – ${chog.end}` : "",
+    item(t("stripTithi"), `${p.paksha} ${p.tithi}`,
+      `${t("stripMoonIn").replace("{sign}", p.moonSign)} · ${sourceLabel}`) +
+    item(t("stripNakshatra"), p.nakshatra || "—",
+      (p.yoga ? t("stripYoga").replace("{yoga}", p.yoga) : "") + (p.server ? "" : ` · ${t("unavailableLabel")}`)) +
+    item(t("stripHora"), hora.lord,
+      hora.unavailable ? `${currentPlace().name} · ${t("unavailableLabel")}`
+        : `${currentPlace().name} · ${hora.start} – ${hora.end}` + staleSuffix(hora.stale)) +
+    item(t("stripChoghadiya"), chog.name || "—",
+      chog.unavailable ? t("unavailableLabel")
+        : `${chog.start} – ${chog.end}` + staleSuffix(chog.stale),
          CHOG_QUALITY[chog.name] === "good" ? "good" : CHOG_QUALITY[chog.name] ? "warn" : "") +
-    (tc ? item("Tara bala", String(tc.tara), tc.source, tc.taraGood ? "good" : "warn") +
-          item("Chandra bala", String(tc.chandra), "", tc.chandraGood ? "good" : "warn") : "") +
-    item("Personal day", String(nums.day), `Month ${nums.month} · Year ${nums.year}`) +
-    item("Rahu kaal", w.rahuKaal || "—", w.approx ? "approx" : "", "warn");
+    (tc ? item(t("stripTara"), String(tc.tara), tc.source, tc.taraGood ? "good" : "warn") +
+          item(t("stripChandra"), String(tc.chandra), "", tc.chandraGood ? "good" : "warn") : "") +
+    item(t("stripPersonalDay"), String(nums.day), `${t("stripMonth")} ${nums.month} · ${t("stripYear")} ${nums.year}`) +
+    item(t("stripRahuKaal"), w.rahuKaal || "—",
+      w.unavailable ? t("unavailableLabel") : w.stale ? `${t("staleLabel")} · ${fmtStamp(w.fetchedAt)}` : "", "warn");
   const fg = focusGraha(), rem = REMEDY[fg.graha], m = mantraState();
   const transitMoon = charts?.transits?.grahas?.Moon, natalMoon = charts?.grahas?.Moon;
   const moonHouse = transitMoon && natalMoon
@@ -508,12 +1046,12 @@ function renderTodayPanels(){
   <div class="grid2">
     <div class="card glass"><h2>Moon today</h2>
       <p>Transit Moon in <strong>${esc(p.moonSign)}</strong>${p.nakshatra ? `, ${esc(p.nakshatra)}` : ""}.
-      ${moonHouse ? `That is the <strong>${moonHouse}th house from your natal Moon</strong>.` : "Compute charts in Deep for Moon-vs-natal detail."}</p>
+      ${moonHouse ? `That is the <strong>${ord(moonHouse)} house from your natal Moon</strong>.` : "Compute charts in Deep for Moon-vs-natal detail."}</p>
       <p class="muted">Source: ${esc(p.source)}.</p></div>
     <div class="card glass"><h2>Do / avoid</h2>
       <p><span class="pill good">Do</span> ${esc(doAvoid.do)}</p>
       <p><span class="pill warn">Avoid</span> ${esc(doAvoid.avoid)}</p>
-      <p class="muted">Abhijit muhurta: ${esc(w.abhijit || "—")}${w.approx ? " (approx)" : ""}</p></div>
+      <p class="muted">Abhijit muhurta: ${esc(w.abhijit || "—")}${w.stale ? ` (${t("staleLabel")} · ${esc(fmtStamp(w.fetchedAt))})` : ""}</p></div>
   </div>
   <div class="card glass"><p class="eyebrow">Mantra of the day · ${esc(fg.graha)}</p>
     <div class="row spread"><div><h2 style="margin:0">${esc(rem.mantra)}</h2>
@@ -537,7 +1075,7 @@ function renderTodayPanels(){
 function setGreeting(text){
   greetingText = text || "";
   $("#greeting").innerHTML = `<p>${esc(greetingText)}</p>`;
-  const chips = ["What should I focus on today?","How is my career timing?","One practice for this evening?"];
+  const chips = [t("chipFocus"), t("chipCareer"), t("chipPractice")];
   $("#greeting-chips").innerHTML = "";
   chips.forEach(c => {
     const b = document.createElement("button"); b.className = "chip"; b.type = "button"; b.textContent = c;
@@ -559,7 +1097,7 @@ function speak(text, btn, onDone){
   if (speechSynthesis.speaking && !onDone) { speechSynthesis.cancel(); if (btn) btn.textContent = t("listen"); return; }
   const u = new SpeechSynthesisUtterance(text);
   u.rate = 0.94;
-  u.lang = lang() === "Hindi" ? "hi-IN" : lang() === "Tamil" ? "ta-IN" : "en-IN";
+  u.lang = (replyLang || detectLanguage(text, lang())).locale;
   const voices = speechSynthesis.getVoices?.() || [];
   const v = voices.find(x => x.lang?.startsWith(u.lang.slice(0,2)));
   if (v) u.voice = v;
@@ -571,7 +1109,7 @@ function speak(text, btn, onDone){
 
 /* ---------- Ask chat: streaming SSE with honest fallback ---------- */
 function getChat(){ return store.get("chat", []); }
-const FOLLOWUPS = ["Go deeper on that","What timing supports this?","One concrete step for tomorrow?","What should I avoid?"];
+const FOLLOWUPS = () => [t("followDeeper"), t("followTiming"), t("followStep"), t("followAvoid")];
 function renderChat(streamingText){
   const log = $("#chat-log"); const msgs = getChat();
   log.innerHTML = msgs.length || streamingText != null ? "" :
@@ -587,7 +1125,7 @@ function renderChat(streamingText){
       row.appendChild(b); div.appendChild(row);
       if (i === msgs.length - 1 && streamingText == null) {
         const fu = document.createElement("div"); fu.className = "chips followups";
-        FOLLOWUPS.forEach(q => { const c = document.createElement("button");
+        FOLLOWUPS().forEach(q => { const c = document.createElement("button");
           c.className = "chip"; c.type = "button"; c.textContent = q;
           c.addEventListener("click", () => sendChat(q)); fu.appendChild(c); });
         div.appendChild(fu);
@@ -603,11 +1141,11 @@ function renderChat(streamingText){
   log.lastElementChild?.scrollIntoView({block:"end"});
   $("#chat-regen").hidden = !msgs.some(m => m.role === "user") || streamingText != null;
 }
-async function streamChat(history, onToken){
+async function streamChat(history, onToken, userText){
   chatAbort = new AbortController();
   const r = await fetch(API + "/chat/stream", {method:"POST",
     headers:{"Content-Type":"application/json"},
-    body: JSON.stringify({mode:"chat", messages:history, context: chatContext()}),
+    body: JSON.stringify(chatBody(history, userText)),
     signal: chatAbort.signal});
   if (!r.ok || !r.body) { const e = new Error("stream unavailable"); e.status = r.status; throw e; }
   const reader = r.body.getReader(), dec = new TextDecoder();
@@ -642,13 +1180,18 @@ async function sendChat(text, opts = {}){
   status.textContent = "Your guide is thinking…"; sendBtn.disabled = true;
   $("#chat-retry").hidden = true; $("#chat-stop").hidden = false;
   const history = msgs.slice(-12).map(m => ({role:m.role, content:m.content}));
+  // Ground the reply in live data: refresh panchang + charts if stale
+  // (bounded, so a slow engine never hangs the chat).
+  await Promise.race([
+    Promise.allSettled([checkEngine().then(() => fetchPanchang()), ensureFreshCharts()]),
+    new Promise(r => setTimeout(r, 10000))]);
   let reply = null, stopped = false;
   try{
-    try { reply = await streamChat(history, partial => renderChat(partial)); }
+    try { reply = await streamChat(history, partial => renderChat(partial), text); }
     catch(e){
       if (e.name === "AbortError") { stopped = true; throw e; }
       if (e.status === 429) throw e;
-      const d = await apiPost("/chat", {mode:"chat", messages:history, context: chatContext()});
+      const d = await apiPost("/chat", chatBody(history, text));
       reply = d.reply;
       status.textContent = d.model ? `Answered via ${d.model}` : "";
     }
@@ -688,6 +1231,17 @@ $("#chat-retry").addEventListener("click", () => {
   if (msgs.at(-1)?.role === "user" && msgs.at(-1)?.content === lastFailed) { msgs.pop(); store.set("chat", msgs); }
   sendChat(lastFailed);
 });
+for (const id of ["#ai-personal-toggle", "#ai-personal-toggle-journal"]) {
+  const el = $(id);
+  if (!el) continue;
+  el.checked = aiPersonalConsent();
+  el.addEventListener("change", () => {
+    store.set("aiPersonalContext", el.checked);
+    for (const other of ["#ai-personal-toggle", "#ai-personal-toggle-journal"]) {
+      const o = $(other); if (o) o.checked = el.checked;
+    }
+  });
+}
 $("#chat-clear").addEventListener("click", () => { store.del("chat"); renderChat();
   $("#chat-status").textContent = "History cleared on this device."; });
 function recognise(onText){
@@ -695,7 +1249,7 @@ function recognise(onText){
   if (!SR) { $("#chat-status").textContent = "Microphone input is not supported in this browser — type instead.";
     voiceLoop = false; syncVoiceLoopBtn(); return; }
   const rec = new SR();
-  rec.lang = lang() === "Hindi" ? "hi-IN" : lang() === "Tamil" ? "ta-IN" : "en-IN";
+  rec.lang = (replyLang || langInfo(lang())).locale;
   rec.onresult = e => onText(e.results[0][0].transcript);
   rec.onerror = () => { $("#chat-status").textContent = "Could not hear that — try again or type.";
     if (voiceLoop) { voiceLoop = false; syncVoiceLoopBtn(); } };
@@ -719,6 +1273,272 @@ $("#chat-voice-loop").addEventListener("click", () => {
   turn();
 });
 
+/* ---------- Super-deep bodies (upagrahas + modern overlay) ----------
+   Payload contract (Phase A): /charts and /deep may include
+   bodies:{convention, layers:{L1:[body],L2:[],L3:[],L4:[]}} with
+   body={code,name,aliases,layer,longitude,sign,signIndex,house,
+   degreeInSign,nakshatra,pada,retrograde,grade,modern,
+   vargas:{D1:{sign,house}},conjunctions,note,houseResult?}.
+   Defensive parse: anything missing/malformed is dropped or derived
+   only from other payload fields — never invented. If bodies is
+   absent, fall back to the legacy deep.upagrahas dict. Overlay bodies
+   are display-only; no classical calculation reads them. */
+const BODY_CODE = {Gulika:"Gu",Kuligan:"Gu",Mandi:"Md",Maandhi:"Md",
+  Yamakantaka:"Ya",Dhuma:"Dh",Upaketu:"Uk",Kala:"Ka",Mrityu:"Mr",
+  Ardhaprahara:"Ar",Vyatipata:"Vy",Parivesha:"Pv",Indrachapa:"Ic",
+  Uranus:"Ur",Neptune:"Ne",Pluto:"Pl",Chiron:"Ch",Ceres:"Ce",
+  Pallas:"Pa",Juno:"Jn",Vesta:"Vs",Lilith:"Li",Vertex:"Vx"};
+const BODY_ALIASES = {Gulika:["Kuligan","Kuligai"],Mandi:["Maandhi"],
+  Uranus:["Arun"],Neptune:["Varun"],Pluto:["Yam"]};
+const numOr = (v, d=null) => Number.isFinite(+v) && v !== null && v !== "" ? +v : d;
+function bodyText(v){
+  if (typeof v === "string") return v;
+  if (v && typeof v === "object") return v.text || v.result || v.summary || "";
+  return "";
+}
+function normalizeBody(raw, layer){
+  if (!raw || typeof raw !== "object") return null;
+  const name = typeof raw.name === "string" && raw.name.trim() ? raw.name.trim() : null;
+  if (!name) return null;
+  let code = typeof raw.code === "string" ? raw.code.trim() : "";
+  if (!/^[A-Za-z⊕]{1,3}$/.test(code)) code = BODY_CODE[name] || name.slice(0,2);
+  const longitude = numOr(raw.longitude);
+  let signIndex = numOr(raw.signIndex);
+  if (signIndex == null && longitude != null)
+    signIndex = Math.floor(((longitude % 360) + 360) % 360 / 30);
+  if (signIndex == null && SIGNS.includes(raw.sign)) signIndex = SIGNS.indexOf(raw.sign);
+  if (signIndex != null) signIndex = ((Math.round(signIndex) % 12) + 12) % 12;
+  const sign = SIGNS.includes(raw.sign) ? raw.sign
+    : signIndex != null ? SIGNS[signIndex] : null;
+  if (!sign) return null; // no placement in payload -> do not plot or list
+  const vargas = {};
+  if (raw.vargas && typeof raw.vargas === "object")
+    for (const [k,v] of Object.entries(raw.vargas)) {
+      if (!/^D\d+$/.test(k) || !v || typeof v !== "object") continue;
+      const vSign = SIGNS.includes(v.sign) ? v.sign : null;
+      let vIdx = numOr(v.signIndex);
+      if (vIdx == null && vSign) vIdx = SIGNS.indexOf(vSign);
+      const vHouse = numOr(v.house ?? v.houseFromDivisionalLagna);
+      if (vSign || vHouse != null)
+        vargas[k] = {sign: vSign, signIndex: vIdx == null ? null
+          : ((Math.round(vIdx) % 12) + 12) % 12,
+          house: vHouse == null ? null : Math.round(vHouse)};
+    }
+  let house = numOr(raw.house ?? raw.houseFromLagna ?? vargas.D1?.house);
+  const lagnaIdx = numOr(charts?.lagna?.signIndex)
+    ?? (SIGNS.includes(charts?.lagna?.sign) ? SIGNS.indexOf(charts.lagna.sign) : null);
+  if (house == null && signIndex != null && lagnaIdx != null)
+    house = ((signIndex - lagnaIdx + 12) % 12) + 1;
+  const conjunctions = (Array.isArray(raw.conjunctions) ? raw.conjunctions : [])
+    .map(c => {
+      if (typeof c === "string") return c;
+      if (!c || typeof c !== "object") return "";
+      const who = c.name || c.code || c.body || "";
+      const sep = numOr(c.separationDeg ?? c.separation ?? c.orbDeg ?? c.orb);
+      return who ? who + (sep != null ? ` (${sep.toFixed(1)}°)` : "") : "";
+    }).filter(Boolean);
+  const aliases = [...new Set([...(Array.isArray(raw.aliases)
+      ? raw.aliases.filter(a => typeof a === "string" && a.trim()) : []),
+    ...(BODY_ALIASES[name] || [])])].filter(a => a !== name);
+  return {code, name, aliases, layer, longitude, sign, signIndex,
+    house: house == null ? null : Math.round(house),
+    degreeInSign: numOr(raw.degreeInSign)
+      ?? (longitude != null ? ((longitude % 30) + 30) % 30 : null),
+    nakshatra: typeof raw.nakshatra === "string" ? raw.nakshatra : null,
+    pada: numOr(raw.pada), retrograde: raw.retrograde === true,
+    grade: typeof raw.grade === "string" ? raw.grade : null,
+    modern: typeof raw.modern === "boolean" ? raw.modern : layer !== "L1",
+    vargas, conjunctions, note: bodyText(raw.note),
+    houseResult: bodyText(raw.houseResult)};
+}
+function normalizeBodies(){
+  const empty = {convention:"", source:null,
+    layers:{L1:[],L2:[],L3:[],L4:[]}};
+  const block = [deepData?.bodies, charts?.bodies]
+    .find(b => b && typeof b === "object" && b.layers
+      && typeof b.layers === "object");
+  if (block) {
+    const out = {...empty, source:"bodies",
+      convention: typeof block.convention === "string" ? block.convention : "",
+      layers:{L1:[],L2:[],L3:[],L4:[]}};
+    for (const layer of ["L1","L2","L3","L4"]) {
+      const seen = new Set();
+      for (const raw of Array.isArray(block.layers[layer]) ? block.layers[layer] : []) {
+        const b = normalizeBody(raw, layer);
+        if (b && !seen.has(b.code + "|" + b.name)) {
+          seen.add(b.code + "|" + b.name); out.layers[layer].push(b);
+        }
+      }
+    }
+    if (Object.values(out.layers).some(a => a.length)) return out;
+  }
+  /* Legacy fallback: deep.upagrahas = {Gulika:{...point}, note:"..."} */
+  const legacy = [deepData?.upagrahas, charts?.upagrahas]
+    .find(u => u && typeof u === "object" && !Array.isArray(u));
+  if (legacy) {
+    const out = {...empty, source:"legacy",
+      convention: typeof legacy.note === "string" ? legacy.note : "",
+      layers:{L1:[],L2:[],L3:[],L4:[]}};
+    for (const [key, v] of Object.entries(legacy)) {
+      if (key === "note" || !v || typeof v !== "object") continue;
+      const b = normalizeBody({name: v.name || key, ...v}, "L1");
+      if (b) out.layers.L1.push(b);
+    }
+    if (out.layers.L1.length) return out;
+  }
+  return empty;
+}
+const bodiesAvailable = () => {
+  const n = normalizeBodies();
+  return Object.values(n.layers).some(a => a.length) ? n : null;
+};
+/* Bodies to draw on a chart: layer toggles + varga placement must
+   exist in the payload (D1 from sign/house; other vargas only when
+   the engine sent that varga — never extrapolated). */
+function chartOverlayBodies(varga, lagnaIdx, recomputeHouse = false){
+  const n = bodiesAvailable(); if (!n) return [];
+  const picked = [];
+  if (bodyLayers.L1) picked.push(...n.layers.L1.filter(b =>
+    bodyLayers.L1All || b.code === "Gu" || b.code === "Md"));
+  if (bodyLayers.L2) picked.push(...n.layers.L2);
+  if (bodyLayers.L3) picked.push(...n.layers.L3);
+  return picked.map(b => {
+    let house = null, sign = b.sign;
+    if (varga === "D1") {
+      house = recomputeHouse && b.signIndex != null && lagnaIdx != null
+        ? ((b.signIndex - lagnaIdx + 12) % 12) + 1
+        : b.house ?? b.vargas.D1?.house
+          ?? (b.signIndex != null && lagnaIdx != null
+            ? ((b.signIndex - lagnaIdx + 12) % 12) + 1 : null);
+    } else {
+      const v = b.vargas[varga]; if (!v) return null;
+      sign = v.sign || sign;
+      house = v.house ?? (v.signIndex != null && lagnaIdx != null
+        ? ((v.signIndex - lagnaIdx + 12) % 12) + 1 : null);
+    }
+    return house >= 1 && house <= 12 ? {...b, chartHouse: house, chartSign: sign} : null;
+  }).filter(Boolean);
+}
+function layerTogglesHTML(){
+  const n = bodiesAvailable();
+  const counts = n ? Object.fromEntries(Object.entries(n.layers)
+    .map(([k,a]) => [k, a.length])) : {L1:0,L2:0,L3:0,L4:0};
+  const tgl = (key, label, sub, disabled=false) =>
+    `<label class="layer-toggle${disabled ? " is-disabled" : ""}">
+       <input type="checkbox" data-layer="${key}" ${bodyLayers[key] ? "checked" : ""}
+         ${disabled ? "disabled" : ""}>
+       <span><strong>${esc(label)}</strong><small>${esc(sub)}</small></span></label>`;
+  return `<div class="layer-toggles" role="group" aria-label="Chart body layers">
+    ${tgl("L1", "L1 · Gu + Md", counts.L1
+      ? "Gulika/Kuligan + Mandi/Maandhi on chart" : "upagrahas unavailable", !counts.L1)}
+    ${tgl("L1All", "All upagrahas", counts.L1
+      ? `all ${counts.L1} L1 points on chart` : "—", !counts.L1 || !bodyLayers.L1)}
+    ${tgl("L2", "L2 · Modern", counts.L2
+      ? "Uranus · Neptune · Pluto — on, tap to hide" : "not provided by engine", !counts.L2)}
+    ${tgl("L3", "L3 · Extended", counts.L3
+      ? "asteroids · Chiron · Lilith · Vertex — on, tap to hide" : "not provided by engine", !counts.L3)}
+  </div>
+  <div class="legend body-legend">
+    <span><b class="layer-l1">Gu</b> Gulika / Kuligan</span>
+    <span><b class="layer-l1">Md</b> Mandi / Maandhi</span>
+    <span><b class="layer-l2">Ur Ne Pl</b> modern planets — not classical grahas</span>
+    <span><b class="layer-l3">Ch Ce Pa Jn Vs Li Vx</b> extended points</span>
+  </div>
+  ${n?.convention ? `<p class="muted">Convention: ${esc(n.convention)}</p>` : ""}
+  ${!n ? `<p class="muted">Upagraha / modern bodies are not in the engine
+    response yet — charts show Lagna + 9 grahas only. Nothing is estimated
+    on this device.${deepError ? " Deep fetch: " + esc(deepError) : ""}</p>` : ""}
+  ${n && deepStale ? `<p class="muted">Bodies from stale/offline Deep copy ·
+    fetched ${esc(fmtStamp(deepMeta?.fetchedAt))} — reconnect to refresh.</p>` : ""}`;
+}
+function bodySheet(code, layer){
+  const n = bodiesAvailable(); if (!n) return;
+  const b = (n.layers[layer] || []).concat(
+    ...Object.values(n.layers)).find(x => x.code === code
+      && (!layer || x.layer === layer));
+  if (!b) return;
+  const kv = (k,v) => v == null || v === "" ? ""
+    : `<div><span>${esc(k)}</span><strong>${esc(v)}</strong></div>`;
+  const vargaRows = Object.entries(b.vargas)
+    .sort(([a],[c]) => (+a.slice(1)) - (+c.slice(1)))
+    .map(([k,v]) => tr([k, esc(v.sign || "—"),
+      v.house != null ? "house " + v.house : "—"]));
+  openSheet(`${b.code} · ${b.name}${b.aliases.length
+      ? " (" + b.aliases.join(" / ") + ")" : ""}`, `
+    <div class="kv">
+      ${kv("Layer", b.layer + (b.modern ? " · modern overlay" : " · upagraha"))}
+      ${kv("Sign", b.sign + (b.degreeInSign != null
+        ? " " + b.degreeInSign.toFixed(2) + "°" : ""))}
+      ${kv("House (lagna)", b.house)}
+      ${kv("Nakshatra", b.nakshatra
+        ? b.nakshatra + (b.pada ? " pada " + b.pada : "") : null)}
+      ${kv("Retrograde", b.retrograde ? "Yes" : "No")}
+      ${kv("Evidence grade", b.grade)}
+      ${kv("Conjunct (same sign)", b.conjunctions.join(", ") || "—")}
+    </div>
+    ${b.houseResult ? `<p><strong>House result:</strong> ${esc(b.houseResult)}</p>` : ""}
+    ${b.note ? `<p class="muted">${esc(b.note)}</p>` : ""}
+    ${vargaRows.length ? `<h3>Varga placements (engine-provided)</h3>`
+      + table(["Varga","Sign","House"], vargaRows) : ""}
+    <p class="muted">${b.modern
+      ? "Modern overlay point: no classical lordship, dignity, dasha or shadbala."
+      : "Upagraha: read with its dispositor and conjunct grahas; it has no Vimshottari period of its own."}
+      ${n.convention ? " Convention: " + esc(n.convention) : ""}</p>`);
+}
+function bodiesTableHTML(list, caption){
+  if (!list.length) return "";
+  return `<div class="bodies-table">` + table(
+    ["Body","Sign · degree","Nakshatra","H","With","Grade"],
+    list.map(b => tr([
+      `<b class="layer-${b.layer.toLowerCase()}">${esc(b.code)}</b> ${esc(b.name)}` +
+        (b.aliases.length ? ` <span class="muted">(${esc(b.aliases.join(" / "))})</span>` : "") +
+        (b.retrograde ? " (R)" : ""),
+      esc(b.sign) + (b.degreeInSign != null
+        ? " " + b.degreeInSign.toFixed(2) + "°" : ""),
+      b.nakshatra ? `${esc(b.nakshatra)}${b.pada ? "-" + b.pada : ""}` : "—",
+      b.house ?? "—", esc(b.conjunctions.join(", ") || "—"),
+      esc(b.grade || "—")], "clickable")
+      .replace("<tr", `<tr data-body-row="${esc(b.code)}" data-body-layer="${b.layer}" tabindex="0"`)))
+    + `</div>` + (caption ? `<p class="muted">${caption}</p>` : "");
+}
+function bodiesSectionsHTML(){
+  const n = bodiesAvailable();
+  if (!n) return `<div class="card glass"><h2>Upagrahas &amp; modern bodies</h2>
+    <p class="muted">The engine response did not include upagraha or modern-body
+    placements, so none are shown — this app never estimates them on-device.
+    ${deepError ? "Deep fetch: " + esc(deepError) : ""}</p></div>`;
+  let html = "";
+  if (n.layers.L1.length) {
+    const tier1 = n.layers.L1.filter(b => b.code === "Gu" || b.code === "Md");
+    html += `<div class="card glass"><h2>Upagrahas (L1)</h2>
+      <p class="muted">Gu = Gulika / Kuligan · Md = Mandi / Maandhi — all
+      upagrahas on the Kundli and varga charts by default; toggles above
+      the D1 chart hide layers.
+      ${n.convention ? "Convention: " + esc(n.convention) : ""}
+      ${deepStale ? ` Stale/offline Deep copy · fetched ${esc(fmtStamp(deepMeta?.fetchedAt))}.` : ""}</p>
+      ${bodiesTableHTML(n.layers.L1,
+        "Tap a row for house result, conjunctions and varga placements. Upagrahas have no dasha, shadbala or lordship of their own.")}
+      ${tier1.filter(b => b.houseResult).map(b =>
+        `<p><strong>${esc(b.code)} ${esc(b.name)} — house ${b.house}:</strong>
+         ${esc(b.houseResult)}</p>`).join("")}
+    </div>`;
+  }
+  if (n.layers.L2.length) html += `<div class="card glass"><h2>Modern planets (L2)</h2>
+    <p class="muted">Uranus (Arun), Neptune (Varun) and Pluto (Yam) are a modern
+    overlay, shown on charts by default (L2 toggle hides them). They are not classical grahas:
+    no sign lordship (Aquarius stays Saturn's, Scorpio stays Mars's), no dignity,
+    dasha or shadbala — slow generational background only.</p>
+    ${bodiesTableHTML(n.layers.L2, "Tap a row for detail.")}</div>`;
+  const extended = [...n.layers.L3, ...n.layers.L4];
+  if (extended.length) html += `<div class="card glass"><h2>Extended points (L3${n.layers.L4.length ? " + L4 research" : ""})</h2>
+    <p class="muted">Asteroids, Chiron, Lilith, Vertex and research points —
+    Western/modern imports, shown on charts by default (L3 toggle hides them)
+    ${n.layers.L4.length ? "(L4 stays table-only)" : ""}. Tight conjunctions to
+    Lagna/grahas only; never classical strength or lordship.</p>
+    ${bodiesTableHTML(extended, "Tap a row for detail.")}</div>`;
+  return html;
+}
+
 /* ---------- Deep Analysis ---------- */
 const D_PURPOSE = {D1:"Rashi — life overall",D2:"Hora — wealth",D3:"Drekkana — siblings, courage",D4:"Chaturthamsa — home, fortune",
 D7:"Saptamsa — children, creativity",D9:"Navamsa — marriage, dharma",D10:"Dashamsa — career",D12:"Dwadasamsa — parents, lineage",
@@ -739,26 +1559,51 @@ function dignityClass(d){
   if (s.includes("enemy")) return "dig-enemy";
   return "dig-neutral";
 }
-function chartSVG(chart, label, tappable = false){
+function chartSVG(chart, label, tappable = false, opts = {}){
   const bodies = chart?.bodies || {};
   const lagnaIdx = bodies.Lagna?.signIndex ?? 0;
+  const varga = opts.varga || label;
   const byHouse = {};
   Object.entries(bodies).forEach(([name,b]) => {
     const h = b.houseFromDivisionalLagna || ((b.signIndex - lagnaIdx + 12) % 12) + 1;
-    (byHouse[h] ||= []).push({name, dignity:b.dignity});
+    (byHouse[h] ||= []).push({name, glyph: ABBR[name] || name.slice(0,2),
+      dignity: b.dignity, retrograde: b.retrograde === true});
   });
+  /* Overlay layers (all on by default; toggles hide). Core grahas stay
+     first in each house; overlay glyphs carry layer colour + title. */
+  chartOverlayBodies(varga, lagnaIdx, opts.recomputeHouse)
+    .forEach(b => (byHouse[b.chartHouse] ||= []).push({
+      name: b.name, glyph: b.code, layer: b.layer, code: b.code,
+      retrograde: b.retrograde,
+      title: `${b.code} ${b.name}${b.aliases.length
+        ? " (" + b.aliases.join("/") + ")" : ""} — ${b.chartSign}, house ${b.chartHouse} (${b.layer})`}));
   let cells = "";
   for (let h = 1; h <= 12; h++){
     const [cx, cy] = HOUSE_CENTRE[h];
     const signNum = ((lagnaIdx + h - 1) % 12) + 1;
     const planets = byHouse[h] || [];
+    const cols = Math.min(planets.length, 3) || 1;
+    const rows = Math.ceil(planets.length / cols) || 1;
     cells += `<polygon class="house" points="${HOUSE_POLY[h]}"/>` +
       `<text class="sign-num" x="${cx}" y="${cy-4.5}" text-anchor="middle">${signNum}</text>` +
       planets.map((p,i) => {
-        const x = cx + (i - (planets.length-1)/2) * 8;
-        const attrs = tappable && p.name !== "Lagna"
+        const col = i % cols, row = Math.floor(i / cols);
+        const inRow = Math.min(cols, planets.length - row * cols);
+        const spacing = inRow > 1 ? Math.min(9.8, 19.6/(inRow-1)) : 0;
+        const gx = Math.max(14, Math.min(86, cx));
+        const x = gx + (col - (inRow-1)/2) * spacing;
+        const y = cy + 4.6 + (row - (rows-1)/2) * 5.6;
+        const attrs = tappable && p.code
+          ? ` data-body="${esc(p.code)}" data-body-layer="${p.layer}" tabindex="0" role="button" aria-label="${esc(p.title)} details"`
+          : tappable && p.name !== "Lagna"
           ? ` data-planet="${esc(p.name)}" tabindex="0" role="button" aria-label="${esc(p.name)} details"` : "";
-        return `<text class="planet ${dignityClass(p.dignity)}" x="${x}" y="${cy+5}" text-anchor="middle"${attrs}>${esc(ABBR[p.name] || p.name.slice(0,2))}</text>`;
+        const fs = planets.length >= 5 ? ' font-size="4.4"'
+          : planets.length >= 3 ? ' font-size="5.0"' : "";
+        const cls = p.layer ? `planet layer-${p.layer.toLowerCase()}`
+          : `planet ${dignityClass(p.dignity)}`;
+        return `<text class="${cls}" x="${x}" y="${y}" text-anchor="middle"${fs}${attrs}>` +
+          (p.title ? `<title>${esc(p.title)}</title>` : "") +
+          `${esc(p.glyph)}${p.retrograde ? "ᴿ" : ""}</text>`;
       }).join("");
   }
   return `<svg class="chart-svg draw" viewBox="0 0 100 100" role="img" aria-label="${esc(label)} chart">${cells}</svg>`;
@@ -800,15 +1645,68 @@ async function fetchCharts(){
     timezone: profile.timezone, ayanamsa: settings.ayanamsa, topocentric: settings.topocentric,
     nodeType: settings.nodeType, dashaYearDays: settings.dashaYearDays});
   charts = data;
-  store.set("chartsCache", {key: settingsKey(), data});
+  chartsMeta = {fetchedAt: new Date().toISOString(),
+    engineVersion: data.engineVersion || engineVersion};
+  chartsStale = false;
+  store.set("chartsCache", {key: chartsKey(), fetchedAt: chartsMeta.fetchedAt,
+    engineVersion: chartsMeta.engineVersion, data});
   return data;
 }
 let prefetching = null;
-function prefetchCharts(){
-  if (!profile || charts) return Promise.resolve(charts);
-  prefetching ||= fetchCharts().catch(() => null).finally(() => prefetching = null);
+/* Refresh whenever the copy is missing, from another engine, or not
+   computed today (transits/dasha move). Offline: keep the copy, flag stale. */
+function ensureFreshCharts(force = false){
+  if (!profile) return Promise.resolve(null);
+  if (!force && charts && chartsStaleReason() === null) {
+    chartsStale = false; return Promise.resolve(charts);
+  }
+  prefetching ||= fetchCharts()
+    .catch(() => { chartsStale = !!charts; return charts; })
+    .finally(() => prefetching = null);
   return prefetching;
 }
+const prefetchCharts = () => ensureFreshCharts();
+async function fetchDeep(){
+  const data = await apiPost("/deep", {
+    birthDate: profile.birthDate, birthTime: profile.birthTime, lat: profile.lat, lon: profile.lon,
+    timezone: profile.timezone, ayanamsa: settings.ayanamsa, topocentric: settings.topocentric,
+    nodeType: settings.nodeType, dashaYearDays: settings.dashaYearDays});
+  deepData = data;
+  deepMeta = {fetchedAt: new Date().toISOString(),
+    engineVersion: data.engineVersion || engineVersion};
+  deepStale = false; deepError = null;
+  store.set("deepCache", {key: chartsKey(), fetchedAt: deepMeta.fetchedAt,
+    engineVersion: deepMeta.engineVersion, data});
+  return data;
+}
+let prefetchingDeep = null;
+function deepStaleReason(){
+  if (!deepData) return "missing";
+  if (engineVersion && deepMeta?.engineVersion !== engineVersion) return "engine";
+  const at = deepData.computedAt || deepMeta?.fetchedAt, d = new Date(at || "");
+  if (Number.isNaN(d)) return "undated";
+  const day = new Intl.DateTimeFormat("en-CA",
+    {timeZone: profile?.timezone || "Asia/Calcutta"}).format(d);
+  if (day !== todayKey()) return "day";
+  if (Date.now() - d.getTime() > 12 * 3600e3) return "age";
+  return null;
+}
+/* /deep failure never blocks charts: keep any labelled stale copy,
+   record the error for the Deep bodies section, fabricate nothing. */
+function ensureFreshDeep(force = false){
+  if (!profile) return Promise.resolve(null);
+  if (!force && deepData && deepStaleReason() === null) {
+    deepStale = false; return Promise.resolve(deepData);
+  }
+  prefetchingDeep ||= fetchDeep()
+    .catch(e => { deepStale = !!deepData;
+      deepError = e.status === 429 ? "chart engine limit reached for today"
+        : "engine unreachable"; return deepData; })
+    .finally(() => prefetchingDeep = null);
+  return prefetchingDeep;
+}
+const ensureFreshData = (force = false) =>
+  Promise.allSettled([ensureFreshCharts(force), ensureFreshDeep(force)]);
 async function loadCharts(){
   if (!profile) return;
   settings = {ayanamsa: $("#set-ayanamsa").value, nodeType: $("#set-node").value,
@@ -818,18 +1716,26 @@ async function loadCharts(){
   status.textContent = "Computing with the Swiss Ephemeris engine…"; btn.disabled = true;
   $("#deep-results").innerHTML = '<div class="card glass"><div class="skeleton tall"></div><div class="skeleton"></div><div class="skeleton short"></div></div>';
   try{
-    await fetchCharts();
-    status.textContent = `Computed ${new Date(charts.computedAt).toLocaleString()} · ${charts.ephemeris || ""}`;
+    const [chartsResult] = await Promise.allSettled([fetchCharts(),
+      fetchDeep().catch(e => {
+        deepStale = !!deepData;
+        deepError = e.status === 429 ? "chart engine limit reached for today"
+          : "engine unreachable"; })]);
+    if (chartsResult.status === "rejected") throw chartsResult.reason;
+    status.textContent = `${chartsFreshnessLabel()} ${charts.ephemeris || ""}` +
+      (deepError ? ` Deep bodies: ${deepError}.` : "");
     renderDeep(); renderRail();
   }catch(e){
+    chartsStale = !!charts;
     status.textContent = e.status === 429 ? "Chart engine limit reached for today — cached charts still show below."
+      : charts ? `Chart engine unreachable — showing ${chartsFreshnessLabel()}`
       : "Chart engine unreachable. Check connection and retry; nothing was faked.";
     renderDeep();
   }finally{ btn.disabled = false; }
 }
 $("#charts-load").addEventListener("click", loadCharts);
 function table(headers, rows){
-  return `<div class="table-wrap"><table><thead><tr>${headers.map(h=>`<th>${esc(h)}</th>`).join("")}</tr></thead>` +
+  return `<div class="table-wrap" tabindex="0"><table><thead><tr>${headers.map(h=>`<th>${esc(h)}</th>`).join("")}</tr></thead>` +
     `<tbody>${rows.join("")}</tbody></table></div>`;
 }
 const tr = (cells, cls="") => `<tr class="${cls}">${cells.map(c=>`<td>${c}</td>`).join("")}</tr>`;
@@ -851,6 +1757,7 @@ function renderDeep(){
   const L = charts.lagna || {}, G = charts.grahas || {}, cur = charts.vimshottari?.current;
   const dc = charts.divisionalCharts || {};
   let html = `<div class="card glass"><h2>Essentials</h2>
+    <p class="muted">${esc(chartsFreshnessLabel())}</p>
     <div class="kv">
       <div><span>Lagna</span><strong>${esc(L.sign)} ${L.degreeInSign?.toFixed(2)}°</strong><br><small>${esc(L.nakshatra)} pada ${L.pada}</small></div>
       <div><span>Moon</span><strong>${esc(G.Moon?.sign)}</strong><br><small>${esc(G.Moon?.nakshatra)}-${G.Moon?.pada}</small></div>
@@ -866,6 +1773,7 @@ function renderDeep(){
       <span><i style="background:var(--accent)"></i>Friend</span>
       <span><i style="background:var(--warning)"></i>Enemy</span>
       <span><i style="background:var(--error)"></i>Debilitated</span></div>` : ""}
+    ${layerTogglesHTML()}
   </div>`;
 
   const sud = [["Lagna","Lagna"],["Chandra (Moon)","Moon"],["Surya (Sun)","Sun"]]
@@ -873,7 +1781,7 @@ function renderDeep(){
   if (sud.length === 3) html += `<div class="card glass"><h2>Sudarshana — three pillars</h2>
     <p class="muted">The same chart read from Lagna, Moon and Sun. A theme seen in all three is a strong witness.</p>
     <div class="gallery">${sud.map(([label,c]) =>
-      `<div class="chart-tile" role="img" aria-label="Sudarshana ${esc(label)}">${chartSVG(c, label)}<h3>${esc(label)}</h3></div>`).join("")}
+      `<div class="chart-tile" role="img" aria-label="Sudarshana ${esc(label)}">${chartSVG(c, label, false, {varga:"D1", recomputeHouse:true})}<h3>${esc(label)}</h3></div>`).join("")}
     </div></div>`;
 
   html += `<div class="card glass"><h2>Sixteen divisional charts</h2><div class="gallery">` +
@@ -887,6 +1795,8 @@ function renderDeep(){
     Object.entries(G).map(([n,g]) => tr([esc(n)+(g.retrograde?" (R)":""), esc(g.sign),
       g.degreeInSign?.toFixed(2)+"°", `${esc(g.nakshatra)}-${g.pada}`, g.houseFromLagna,
       esc(g.dignity||"—")], "clickable").replace("<tr", `<tr data-planet-row="${esc(n)}" tabindex="0"`))) + `</div>`;
+
+  html += bodiesSectionsHTML();
 
   if (charts.yogas?.length) html += `<div class="card glass"><h2>Yogas (rule-detected)</h2>` +
     charts.yogas.map(y=>`<p><strong>${esc(y.name)}</strong> — ${esc(y.evidence)}</p>`).join("") + `</div>`;
@@ -995,15 +1905,32 @@ function renderDeep(){
   box.innerHTML = html;
   $$("[data-chart]", box).forEach(tile => tile.addEventListener("click", () => {
     const k = tile.dataset.chart;
+    const overlay = chartOverlayBodies(k, dc[k].bodies?.Lagna?.signIndex ?? 0);
     openSheet(`${k} ${dc[k].name||""} — ${D_PURPOSE[k]}`,
       chartSVG(dc[k], k, k === "D1") + table(["Body","Sign","House","Dignity","Boundary"],
         Object.entries(dc[k].bodies||{}).map(([n,b]) => tr([esc(n), esc(b.sign),
           b.houseFromDivisionalLagna ?? "—", esc(b.dignity||"—"),
-          b.timeSensitive ? "time-sensitive" : (b.boundaryDistanceDeg?.toFixed(2)+"°")]))) +
-      `<p class="muted">Tap a planet in D1 for its full detail sheet.</p>`);
+          b.timeSensitive ? "time-sensitive" : (b.boundaryDistanceDeg?.toFixed(2)+"°")]))
+        .concat(overlay.map(b => tr([
+          `<b class="layer-${b.layer.toLowerCase()}">${esc(b.code)}</b> ${esc(b.name)}`,
+          esc(b.chartSign), b.chartHouse, b.layer + (b.modern ? " modern" : " upagraha"),
+          "—"], "clickable").replace("<tr",
+            `<tr data-body-row="${esc(b.code)}" data-body-layer="${b.layer}" tabindex="0"`)))) +
+      `<p class="muted">Tap a planet in D1 for its full detail sheet.` +
+      (k !== "D1" && !overlay.length && bodiesAvailable()
+        ? " Overlay bodies appear in a varga only when the engine provides that varga placement." : "") +
+      `</p>`);
     wirePlanetTaps($("#modal-body"));
   }));
   wirePlanetTaps(box);
+  $$("[data-layer]", box).forEach(el => el.addEventListener("change", () => {
+    bodyLayers[el.dataset.layer] = el.checked;
+    if (el.dataset.layer === "L1" && !el.checked) bodyLayers.L1All = false;
+    store.set("bodyLayers", bodyLayers);
+    const y = scrollY; renderDeep(); scrollTo({top: y});
+    const again = $(`[data-layer="${el.dataset.layer}"]`, $("#deep-results"));
+    if (again && !again.disabled) again.focus({preventScroll: true});
+  }));
 }
 function wirePlanetTaps(root){
   $$("[data-planet]", root).forEach(el => {
@@ -1013,6 +1940,14 @@ function wirePlanetTaps(root){
   $$("[data-planet-row]", root).forEach(el => {
     el.addEventListener("click", () => planetSheet(el.dataset.planetRow));
     el.addEventListener("keydown", e => { if (e.key === "Enter") planetSheet(el.dataset.planetRow); });
+  });
+  $$("[data-body]", root).forEach(el => {
+    el.addEventListener("click", () => bodySheet(el.dataset.body, el.dataset.bodyLayer));
+    el.addEventListener("keydown", e => { if (e.key === "Enter") bodySheet(el.dataset.body, el.dataset.bodyLayer); });
+  });
+  $$("[data-body-row]", root).forEach(el => {
+    el.addEventListener("click", () => bodySheet(el.dataset.bodyRow, el.dataset.bodyLayer));
+    el.addEventListener("keydown", e => { if (e.key === "Enter") bodySheet(el.dataset.bodyRow, el.dataset.bodyLayer); });
   });
 }
 $("#modal-close").addEventListener("click", () => $("#chart-modal").hidden = true);
@@ -1078,6 +2013,7 @@ AREAS.forEach(a => {
 });
 async function analyseArea(area, btn){
   const out = $("#analysis-result");
+  await ensureFreshCharts();
   if (!charts) { out.innerHTML = "<p>Compute your charts first (button above), then analyse.</p>"; return; }
   btn.disabled = true; out.innerHTML = '<div class="skeleton"></div><div class="skeleton short"></div>';
   const compact = JSON.stringify({
@@ -1089,7 +2025,9 @@ async function analyseArea(area, btn){
     const d = await apiPost("/chat", {mode:"chat",
       messages:[{role:"user", content:`${PROTOCOL}\n\nArea: ${area}.\nChart data (JSON): ${compact}`}],
       context: chatContext()}, 90000);
-    out.innerHTML = `<div class="card glass"><h3>${esc(area)}</h3><p style="white-space:pre-wrap">${esc(d.reply)}</p></div>`;
+    out.innerHTML = `<div class="card glass"><h3>${esc(area)}</h3>
+      <p class="muted">${esc(chartsFreshnessLabel())}</p>
+      <p style="white-space:pre-wrap">${esc(d.reply)}</p></div>`;
     const readings = store.get("readings", []);
     readings.push({kind:"analysis", area, at:new Date().toISOString(), text:d.reply});
     store.set("readings", readings.slice(-50));
@@ -1106,11 +2044,13 @@ function renderPanchangInto(el, compact=false){
   el.innerHTML = `${compact ? "<h2>Panchang today</h2>" : ""}
     <p><strong>${esc(p.paksha)} ${esc(p.tithi)}</strong> · ${esc(p.vara)} · Moon in ${esc(p.moonSign)} · Sun in ${esc(p.sunSign)}</p>
     <p class="muted">Nakshatra ${esc(p.nakshatra||"—")} · Yoga ${esc(p.yoga||"—")} · Karana ${esc(p.karana||"—")}.
-    Sunrise ${esc(w.sunrise||"—")}, sunset ${esc(w.sunset||"—")}. Source: ${esc(p.source)}${w.approx ? "; windows approximated from a 6 AM–6 PM solar day until the server panchang is live" : ""}.</p>`;
+    Sunrise ${esc(w.sunrise||"—")}, sunset ${esc(w.sunset||"—")}. Source: ${esc(p.source)}.</p>`;
 }
 async function renderPanchangScreen(){
   const el = $("#panchang-body");
   el.innerHTML = '<div class="card glass"><div class="skeleton tall"></div><div class="skeleton"></div></div>';
+  syncPlaceUI();
+  await checkEngine();
   await fetchPanchang();
   const p = panchangData(), w = dayWindows(), chog = choghadiyaTable(), hora = horaTable();
   const curChog = currentChoghadiya(), curHora = horaNow();
@@ -1129,7 +2069,7 @@ async function renderPanchangScreen(){
       <div><span>Moon / Sun</span><strong>${esc(p.moonSign)} / ${esc(p.sunSign)}</strong></div>
     </div>
     <p class="muted">Source: ${esc(p.source)}.</p></div>
-  <div class="card glass"><h2>Day windows${w.approx ? " (approximate)" : ""}</h2>
+  <div class="card glass"><h2>Day windows — ${esc(p.place)}${w.stale ? ` (${t("staleLabel")} · ${esc(fmtStamp(w.fetchedAt))})` : ""}</h2>
     <div class="kv">
       <div><span>Sunrise</span><strong>${esc(w.sunrise||"—")}</strong></div>
       <div><span>Sunset</span><strong>${esc(w.sunset||"—")}</strong></div>
@@ -1137,13 +2077,240 @@ async function renderPanchangScreen(){
       <div><span>Rahu kaal</span><strong>${esc(w.rahuKaal||"—")}</strong></div>
       <div><span>Yamaganda</span><strong>${esc(w.yamaganda||"—")}</strong></div>
       <div><span>Gulika</span><strong>${esc(w.gulika||"—")}</strong></div>
-    </div>${w.approx ? '<p class="muted">Approximated from a 6 AM–6 PM solar day. Exact sunrise-based windows arrive with the server panchang endpoint.</p>' : ""}</div>
-  <div class="card glass"><h2>Choghadiya — day</h2>${table(["Name","Window","Quality"], slotRows(chog.day, curChog.idx, "day"))}</div>
-  <div class="card glass"><h2>Choghadiya — night</h2>${table(["Name","Window","Quality"], slotRows(chog.night, curChog.idx, "night"))}</div>
-  <div class="card glass"><h2>Hora table</h2>${table(["Hora lord","Window"],
-    hora.map(h => tr([esc(h.lord), `${esc(h.start)} – ${esc(h.end)}`], h.idx === curHora.idx ? "current" : "")))}
-    <p class="muted">Current slot is highlighted. ${hora[0]?.approx ? "Hora approximated from 6 AM; server panchang will use true sunrise." : ""}</p></div>`;
+    </div>${w.unavailable ? '<p class="muted">Server windows unavailable — nothing is approximated on this device.</p>' : ""}</div>
+  <div class="card glass"><h2>Choghadiya — day</h2>${chog.day.length ? table(["Name","Window","Quality"], slotRows(chog.day, curChog.idx, "day")) : '<p class="muted">Unavailable from server.</p>'}</div>
+  <div class="card glass"><h2>Choghadiya — night</h2>${chog.night.length ? table(["Name","Window","Quality"], slotRows(chog.night, curChog.idx, "night")) : '<p class="muted">Unavailable from server.</p>'}</div>
+  <div class="card glass"><h2>Hora table — ${esc(p.place)}</h2>${hora.length ? table(["Hora lord","Window"],
+    hora.map(h => tr([esc(h.lord), `${esc(h.start)} – ${esc(h.end)}`], h.idx === curHora.idx ? "current" : "")))
+    : '<p class="muted">Unavailable from server.</p>'}
+    <p class="muted">Current slot is highlighted, recomputed from the server sunrise-based slot times.${hora[0]?.stale ? ` Showing the stale copy fetched ${esc(fmtStamp(p.fetchedAt))}.` : ""}</p></div>
+  <div class="card glass"><h2>${esc(t("muhurtaTitle"))}</h2>
+    <p class="muted">${esc(t("muhurtaHint"))}</p>
+    <button class="primary" id="panchang-muhurta-link" type="button">${esc(t("muhurtaFind"))}</button></div>`;
+  $("#panchang-muhurta-link")?.addEventListener("click", () => show("muhurta"));
 }
+
+/* ---------- current place (panchang/hora/muhurta location) ---------- */
+function syncPlaceUI(){
+  const sel = $("#place-select"); if (!sel) return;
+  sel.value = currentPlace().name;
+}
+$("#place-select")?.addEventListener("change", async e => {
+  const place = PLACES.find(x => x.name === e.target.value) || DEFAULT_PLACE;
+  store.set("currentPlace", place);
+  panchang = null; store.del("panchangCache"); store.del("greeting");
+  await fetchPanchang(true);
+  if (currentScreen === "panchang") renderPanchangScreen();
+  if (currentScreen === "today") loadToday();
+});
+
+/* ---------- Muhurta Finder ----------
+   Shared catalogue: 47 purpose ids, fixed across PWA/Android/backend,
+   all live on engine 2.0.0. Results are fetched live per search for the
+   current place (Chennai by default); a rejected category is reported
+   honestly, never faked. */
+const MUHURTA_LEGACY = ["general","business","purchase"];
+const MUHURTA_GROUPS = [
+  ["essentials", ["general","business","purchase"]],
+  ["digital", ["digital_buy","gadget_phone_laptop","software_subscription",
+    "domain_website_launch","app_launch","online_course_buy","crypto_signup"]],
+  ["money", ["gold_jewellery","vehicle_buy","property_registration","loan_start",
+    "investment_start","bank_account","insurance_start"]],
+  ["work", ["job_joining","interview","business_registration","shop_opening",
+    "product_launch","contract_signing","first_salary_spend"]],
+  ["home", ["griha_pravesh","vastu_puja","bhoomi_puja","house_shifting","furniture_buy"]],
+  ["relationships", ["marriage","engagement","first_meeting"]],
+  ["travel", ["flight_booking","journey_start","foreign_travel","vehicle_delivery"]],
+  ["learning", ["course_start","exam","music_art_start"]],
+  ["health", ["treatment_start","fitness_start"]],
+  ["spiritual", ["puja","mantra_initiation","pilgrimage"]],
+  ["creative", ["video_publish","book_launch","recording_start"]]
+];
+const MUHURTA_ICONS = {
+  essentials:'<circle cx="12" cy="12" r="9"/><path d="M12 3l2.2 6.8L21 12l-6.8 2.2L12 21l-2.2-6.8L3 12l6.8-2.2z"/>',
+  digital:'<rect x="7" y="2.5" width="10" height="19" rx="2"/><path d="M11 18.5h2"/>',
+  money:'<circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="4"/>',
+  work:'<rect x="3" y="8" width="18" height="12" rx="2"/><path d="M9 8V6a3 3 0 0 1 3-3h0a3 3 0 0 1 3 3v2M3 13h18"/>',
+  home:'<path d="M4 11l8-7 8 7M6 9.5V20h12V9.5M10 20v-5h4v5"/>',
+  relationships:'<circle cx="8" cy="12" r="5"/><circle cx="16" cy="12" r="5"/>',
+  travel:'<path d="M3 20l18-9-7 9-2.5-6.5L3 20zM11.5 13.5L21 11"/>',
+  learning:'<path d="M5 4h13v16H5zM5 4v16M9 8h6M9 12h6"/>',
+  health:'<path d="M12 20s-7-4.3-9-9a5 5 0 0 1 9-3 5 5 0 0 1 9 3c-2 4.7-9 9-9 9z"/>',
+  spiritual:'<path d="M12 3c2 3.5 5 5.6 5 9a5 5 0 0 1-10 0c0-3.4 3-5.5 5-9zM12 21v-6"/>',
+  creative:'<rect x="3" y="5" width="18" height="14" rx="2"/><path d="M10 9.5l5 2.5-5 2.5z"/>'
+};
+const mhIcon = g => `<svg viewBox="0 0 24 24" aria-hidden="true">${MUHURTA_ICONS[g] || MUHURTA_ICONS.essentials}</svg>`;
+const mhLabel = id => t("mh_" + id);
+let muhurtaPurpose = "general";
+function mhDisclaimerFor(id){
+  if (id === "crypto_signup" || id === "investment_start") return t("muhurtaFinance");
+  if (id === "treatment_start") return t("muhurtaHealth");
+  return "";
+}
+function renderMuhurta(){
+  const box = $("#muhurta-groups"); if (!box) return;
+  const search = $("#muhurta-search");
+  search.placeholder = t("muhurtaSearchPh");
+  const q = (search.value || "").trim().toLowerCase();
+  const matches = id => !q || [id, I18N.English["mh_"+id], I18N.Hindi["mh_"+id],
+    I18N.Tamil["mh_"+id]].some(v => String(v || "").toLowerCase().includes(q));
+  let html = "", any = false;
+  for (const [group, ids] of MUHURTA_GROUPS) {
+    const shown = ids.filter(matches);
+    if (!shown.length) continue;
+    any = true;
+    html += `<h3 class="muhurta-group">${mhIcon(group)}<span>${esc(t("mhGroup_"+group))}</span></h3>
+      <div class="chips">${shown.map(id =>
+        `<button type="button" class="chip muhurta-chip" data-purpose="${id}"
+          aria-pressed="${id === muhurtaPurpose}">${mhIcon(group)}<span>${esc(mhLabel(id))}</span></button>`).join("")}</div>`;
+  }
+  box.innerHTML = any ? html : `<p class="muted">${esc(t("muhurtaNoMatch"))}</p>`;
+  $$(".muhurta-chip", box).forEach(b => b.addEventListener("click", () => {
+    muhurtaPurpose = b.dataset.purpose; renderMuhurta();
+  }));
+  $("#muhurta-selected").textContent = `${t("muhurtaSelected")}: ${mhLabel(muhurtaPurpose)}`;
+  const disc = $("#muhurta-disclaimer"), discText = mhDisclaimerFor(muhurtaPurpose);
+  disc.textContent = discText; disc.hidden = !discText;
+  const from = $("#muhurta-from"), to = $("#muhurta-to");
+  if (!from.value || !to.value) {
+    const start = todayKey();
+    const end = new Date(Date.parse(start + "T12:00:00Z") + 30 * 864e5).toISOString().slice(0, 10);
+    if (!from.value) from.value = start;
+    if (!to.value) to.value = end;
+  }
+}
+$("#muhurta-search")?.addEventListener("input", debounce(renderMuhurta, 150));
+const mhField = v => (v && typeof v === "object") ? (v.fullName || v.name || "") : (v || "");
+function mhTime(v){
+  if (!v) return "";
+  const s = String(v);
+  if (!s.includes("T")) return s;
+  const d = new Date(s);
+  if (Number.isNaN(d)) return s;
+  return new Intl.DateTimeFormat(langInfo(lang()).locale,
+    {hour:"numeric", minute:"2-digit", timeZone:profile?.timezone || "Asia/Calcutta"}).format(d);
+}
+function mhWindowText(w){
+  if (typeof w === "string") return w;
+  const name = w.choghadiya || w.name || w.label || "";
+  const span = [mhTime(w.start), mhTime(w.end)].filter(Boolean).join(" – ");
+  return [name, span].filter(Boolean).join(" · ");
+}
+function mhDateText(dateStr){
+  const d = new Date(String(dateStr) + "T12:00:00");
+  if (Number.isNaN(d)) return String(dateStr || "");
+  return new Intl.DateTimeFormat(langInfo(lang()).locale,
+    {weekday:"short", day:"numeric", month:"short", year:"numeric"}).format(d);
+}
+function mhShareText(){
+  if (!lastMuhurta) return "";
+  const lines = [`${t("muhurtaTitle")} — ${mhLabel(lastMuhurta.purpose)}`,
+    `${lastMuhurta.fromDate} → ${lastMuhurta.toDate}`];
+  lastMuhurta.windows.slice(0, 3).forEach((w, i) => {
+    lines.push(`${i + 1}. ${mhDateText(w.date)}${w.vara ? " · " + mhField(w.vara) : ""}` +
+      ` · ${t("muhurtaScore")} ${w.score ?? "—"}` +
+      `${mhField(w.tithi) ? " · " + mhField(w.tithi) : ""}` +
+      `${mhField(w.nakshatra) ? " · " + mhField(w.nakshatra) : ""}`);
+    (w.bestWindows || []).slice(0, 2).forEach(bw => lines.push(`   ${mhWindowText(bw)}`));
+  });
+  const disc = mhDisclaimerFor(lastMuhurta.purpose);
+  if (disc) lines.push(disc);
+  return lines.join("\n");
+}
+function renderMuhurtaResults(){
+  const out = $("#muhurta-results"); if (!out || !lastMuhurta) return;
+  const disc = mhDisclaimerFor(lastMuhurta.purpose);
+  out.innerHTML = `
+    <div class="row spread"><h2>${esc(t("muhurtaTop"))} — ${esc(mhLabel(lastMuhurta.purpose))}</h2>
+      <button class="ghost-btn" id="muhurta-share" type="button">${esc(t("muhurtaShare"))}</button></div>
+    ${disc ? `<p class="privacy-note">${esc(disc)}</p>` : ""}
+    <p class="muted">Live engine ${esc(lastMuhurta.engineVersion || "")} · ${esc(lastMuhurta.place || currentPlace().name)} · fetched ${esc(fmtStamp(lastMuhurta.fetchedAt))}.</p>
+    ${lastMuhurta.note ? `<p class="muted">${esc(lastMuhurta.note)}</p>` : ""}
+    ${lastMuhurta.windows.map((w, i) => {
+      const score = Math.max(0, Math.min(100, Number(w.score) || 0));
+      const wins = (w.bestWindows || []).map(mhWindowText).filter(Boolean);
+      const rahu = w.rahuKaal ? [mhTime(w.rahuKaal.start), mhTime(w.rahuKaal.end)].filter(Boolean).join(" – ") : "";
+      const abhijit = w.abhijit ? [mhTime(w.abhijit.start), mhTime(w.abhijit.end)].filter(Boolean).join(" – ") : "";
+      return `<div class="card glass muhurta-card">
+        <div class="row spread muhurta-card-head">
+          <h3>${i + 1}. ${esc(mhDateText(w.date))}${w.vara ? ` · ${esc(mhField(w.vara))}` : ""}</h3>
+          <span class="pill ${score >= 70 ? "good" : score >= 50 ? "warn" : "bad"} num">${esc(t("muhurtaScore"))} ${esc(w.score ?? "—")}</span>
+        </div>
+        <div class="progress" aria-hidden="true"><i style="width:${score}%"></i></div>
+        <div class="kv">
+          <div><span>${esc(t("stripTithi"))}</span><strong>${esc(mhField(w.tithi) || "—")}</strong></div>
+          <div><span>${esc(t("stripNakshatra"))}</span><strong>${esc(mhField(w.nakshatra) || "—")}</strong></div>
+          ${abhijit ? `<div><span>${esc(t("muhurtaAbhijit"))}</span><strong>${esc(abhijit)}</strong></div>` : ""}
+          ${rahu ? `<div><span>${esc(t("muhurtaAvoidRahu"))}</span><strong>${esc(rahu)}</strong></div>` : ""}
+        </div>
+        ${wins.length ? `<p><strong>${esc(t("muhurtaBestWindows"))}:</strong> ${wins.map(esc).join(" · ")}</p>` : ""}
+        ${(w.reasons || []).length ? `<p class="muted"><strong>${esc(t("muhurtaWhy"))}:</strong></p>
+          <ul class="muhurta-reasons">${w.reasons.map(r => `<li>${esc(r)}</li>`).join("")}</ul>` : ""}
+      </div>`;
+    }).join("")}
+    <p class="muted">${esc(t("muhurtaSaved"))}</p>`;
+  $("#muhurta-share")?.addEventListener("click", async () => {
+    const text = mhShareText(), status = $("#muhurta-status");
+    try {
+      if (navigator.share) { await navigator.share({title: t("muhurtaTitle"), text}); return; }
+      throw new Error("no share sheet");
+    } catch (e) {
+      if (e && e.name === "AbortError") return; // user closed the share sheet
+      try { await navigator.clipboard.writeText(text); status.textContent = t("muhurtaCopied"); }
+      catch { status.textContent = text; }
+    }
+  });
+}
+function mhErrorHtml(kind){
+  if (kind === "needsEngine") return `<div class="card glass">
+    <p>${esc(t("muhurtaNeedsEngine"))}</p>
+    <div class="chips">${MUHURTA_LEGACY.map(id =>
+      `<button type="button" class="chip muhurta-legacy" data-purpose="${id}">${esc(mhLabel(id))}</button>`).join("")}</div></div>`;
+  return `<div class="card glass"><p>${esc(t(kind === "limit" ? "muhurtaLimit" : kind === "server" ? "muhurtaServerError" : "muhurtaNetwork"))}</p>
+    <button class="ghost-btn" id="muhurta-retry" type="button">${esc(t("muhurtaRetry"))}</button></div>`;
+}
+async function findMuhurta(){
+  const btn = $("#muhurta-find"), status = $("#muhurta-status"), out = $("#muhurta-results");
+  const fromDate = $("#muhurta-from").value, toDate = $("#muhurta-to").value;
+  const days = (Date.parse(toDate) - Date.parse(fromDate)) / 864e5;
+  if (!fromDate || !toDate || Number.isNaN(days) || days < 0 || days > 61) {
+    status.textContent = t("muhurtaRangeError"); return;
+  }
+  if (!profile) { show("onboard"); return; }
+  btn.disabled = true; status.textContent = t("muhurtaFinding");
+  out.innerHTML = '<div class="card glass"><div class="skeleton tall"></div><div class="skeleton"></div></div>';
+  const place = currentPlace();
+  const body = {fromDate, toDate, purpose: muhurtaPurpose,
+    lat: place.lat, lon: place.lon, timezone: place.timezone,
+    birth: {birthDate: profile.birthDate, birthTime: profile.birthTime,
+      lat: profile.lat, lon: profile.lon, timezone: profile.timezone || "Asia/Calcutta"}};
+  try {
+    const d = await apiPost("/muhurta", body, 60000);
+    const windows = d.topWindows || d.windows || d.results || [];
+    if (!windows.length) { lastMuhurta = null; out.innerHTML = `<div class="card glass"><p>${esc(t("muhurtaEmpty"))}</p></div>`; status.textContent = ""; return; }
+    lastMuhurta = {purpose: muhurtaPurpose, fromDate, toDate, windows, note: d.note || "",
+      place: place.name, engineVersion: d.engineVersion || engineVersion,
+      fetchedAt: new Date().toISOString()};
+    const readings = store.get("readings", []);
+    readings.push({kind:"muhurta", at:new Date().toISOString(), purpose:muhurtaPurpose,
+      fromDate, toDate, top: windows.slice(0, 3).map(w => ({date:w.date, score:w.score,
+        vara:mhField(w.vara), tithi:mhField(w.tithi), nakshatra:mhField(w.nakshatra),
+        bestWindows:(w.bestWindows || []).map(mhWindowText)}))});
+    store.set("readings", readings.slice(-50));
+    status.textContent = "";
+    renderMuhurtaResults();
+  } catch (e) {
+    lastMuhurta = null; status.textContent = "";
+    const kind = e.status === 400 && !MUHURTA_LEGACY.includes(muhurtaPurpose) ? "needsEngine"
+      : e.status === 429 ? "limit" : e.status ? "server" : "network";
+    out.innerHTML = mhErrorHtml(kind);
+    $$(".muhurta-legacy", out).forEach(b => b.addEventListener("click", () => {
+      muhurtaPurpose = b.dataset.purpose; renderMuhurta(); findMuhurta();
+    }));
+    $("#muhurta-retry")?.addEventListener("click", findMuhurta);
+  } finally { btn.disabled = false; }
+}
+$("#muhurta-find")?.addEventListener("click", findMuhurta);
 
 /* ---------- Compatibility ---------- */
 function restoreCompat(){
@@ -1190,7 +2357,7 @@ $("#compat-form").addEventListener("submit", async e => {
           `${v.score} / ${v.max}`, esc(detail(v))]));
     const ma = d.a?.manglik, mb = d.b?.manglik;
     const mangLine = (label, m) => m ? `${label}: <strong>${m.isManglik ? "flagged" : "not flagged"}</strong>
-      (Mars ${esc(m.marsSign||"")}, ${m.marsHouseFromLagna}th from lagna, ${m.marsHouseFromMoon}th from Moon)` : "";
+      (Mars ${esc(m.marsSign||"")}, ${ord(m.marsHouseFromLagna)} from lagna, ${ord(m.marsHouseFromMoon)} from Moon)` : "";
     out.innerHTML = `<div class="card glass"><p class="eyebrow">Ashtakoota</p>
       <div class="score-ring num">${total ?? "—"}<small style="font-size:22px"> / ${max}</small></div>
       <div class="progress"><i style="width:${total ? total/max*100 : 0}%"></i></div>
@@ -1203,9 +2370,10 @@ $("#compat-form").addEventListener("submit", async e => {
       <p class="muted">${esc((d.notes || []).join(" ") || d.summary || "Classical model output — one lens among many, not a verdict.")}</p></div>`;
     return;
   }catch(e){ if (e.status === 429) { out.innerHTML = '<div class="card glass"><p>Compatibility limit reached for today.</p></div>'; return; } }
-  /* Fallback while /compat is not live: real charts for both, partial cited view. */
+  /* Fallback if /compat fails: real live charts for both, partial cited view. */
   try{
-    if (!charts) await fetchCharts();
+    await ensureFreshCharts(true);
+    if (!charts) throw new Error("charts unavailable");
     const theirs = await apiPost("/charts", {...partner, ayanamsa: settings.ayanamsa,
       nodeType: settings.nodeType, dashaYearDays: settings.dashaYearDays, topocentric: settings.topocentric}, 60000);
     const myM = manglik(charts), theirM = manglik(theirs);
@@ -1213,12 +2381,12 @@ $("#compat-form").addEventListener("submit", async e => {
       `${esc(c.grahas?.Moon?.nakshatra||"—")} pada ${c.grahas?.Moon?.pada ?? "—"}`,
       esc(c.lagna?.sign||"—")]);
     out.innerHTML = `<div class="card glass"><h2>${esc(profile.name)} × ${esc(partner.name)}</h2>
-      <p class="muted">The full 36-guna Ashtakoota endpoint is still being deployed — this is a partial,
-      chart-cited view, not a guna score. Nothing here is faked.</p>
+      <p class="muted">The full 36-guna Ashtakoota endpoint did not answer — this is a partial,
+      chart-cited view, not a guna score. Nothing here is faked. ${esc(chartsFreshnessLabel())}</p>
       ${table(["","Moon sign","Moon nakshatra","Lagna"], [moonRow(profile.name, charts), moonRow(partner.name, theirs)])}
       <p>Manglik check (Mars in 1/2/4/7/8/12 from lagna or Moon) —
-        you: <strong>${myM?.flagged ? "flagged" : "not flagged"}</strong> (Mars ${myM?.fromLagna}th from lagna, ${myM?.fromMoon}th from Moon);
-        ${esc(partner.name)}: <strong>${theirM?.flagged ? "flagged" : "not flagged"}</strong> (Mars ${theirM?.fromLagna}th from lagna, ${theirM?.fromMoon}th from Moon).</p>
+        you: <strong>${myM?.flagged ? "flagged" : "not flagged"}</strong> (Mars ${ord(myM?.fromLagna)} from lagna, ${ord(myM?.fromMoon)} from Moon);
+        ${esc(partner.name)}: <strong>${theirM?.flagged ? "flagged" : "not flagged"}</strong> (Mars ${ord(theirM?.fromLagna)} from lagna, ${ord(theirM?.fromMoon)} from Moon).</p>
       <p class="muted">Classical Manglik rules have many cancellations; treat a flag as a prompt for a fuller reading, not a rejection.</p></div>`;
   }catch(e){
     out.innerHTML = `<div class="card glass"><p>${e.status === 429
@@ -1283,7 +2451,7 @@ $("#tarot-ai").addEventListener("click", async e => {
   try{
     const d = await apiPost("/chat", {mode:"chat", messages:[{role:"user",
       content:`Interpret this tarot spread for reflection. Question: "${lastTarot.question || "general"}". Spread: ${spread}. Connect the cards into one story, end with one practical step. No guarantees.`}],
-      context: chatContext()}, 90000);
+      context: chatContext(lastTarot.question || "")}, 90000);
     out.innerHTML = `<div class="card glass"><h3>Guide's reading</h3><p style="white-space:pre-wrap">${esc(d.reply)}</p></div>`;
   }catch(err){
     out.innerHTML = `<p>${err.status===429 ? "Guide resting — daily limit reached." : "Interpretation did not arrive. Tap again to retry."}</p>`;
@@ -1346,7 +2514,7 @@ $("#journal-save").addEventListener("click", () => {
     tags: $("#journal-tags").value.split(",").map(s=>s.trim()).filter(Boolean)});
   renderJournal();
 });
-$("#journal-search").addEventListener("input", renderJournal);
+$("#journal-search").addEventListener("input", debounce(() => { journalShown = 50; renderJournal(); }, 200));
 function trendSVG(j){
   const pts = j.slice(-30).filter(e => e.mood != null || e.energy != null);
   if (pts.length < 2) return "<p class='muted'>Check in for a few days and your mood/energy trend appears here.</p>";
@@ -1366,6 +2534,7 @@ function dashaAt(dateStr){
   const m = md.find(x => dateStr >= String(x.start).slice(0,10) && dateStr < String(x.end).slice(0,10));
   return m ? ` · ${m.lord} mahadasha` : "";
 }
+let journalShown = 50; // render pagination cap (production-32)
 function renderJournal(){
   $("#profile-summary").textContent = profile
     ? `${profile.name} · born ${profile.birthDate}${profile.timeKnown ? " " + profile.birthTime : " (time unknown)"} · ${profile.birthPlace || ""} · ${profile.timezone}. Stored only on this device.`
@@ -1379,12 +2548,19 @@ function renderJournal(){
   const q = ($("#journal-search").value || "").toLowerCase();
   const j = [...all].reverse().filter(e => !q ||
     [e.date, e.note, e.gratitude, ...(e.tags||[])].join(" ").toLowerCase().includes(q));
-  $("#journal-list").innerHTML = j.length ? j.map(e =>
+  $("#journal-list").innerHTML = j.length ? j.slice(0, journalShown).map(e =>
     `<div class="card glass"><strong>${esc(e.date)}</strong>
      <span class="muted">mood ${e.mood ?? "—"} · energy ${e.energy ?? "—"}</span>
      ${(e.tags||[]).map(tag=>`<span class="pill">${esc(tag)}</span>`).join(" ")}
      ${e.note ? `<p>${esc(e.note)}</p>` : ""}${e.gratitude ? `<p class="muted">Gratitude: ${esc(e.gratitude)}</p>` : ""}</div>`).join("")
     : `<div class="card glass"><p class="muted">${q ? "No entries match that search." : "No entries yet. Save today's entry above."}</p></div>`;
+  if (j.length > journalShown) {
+    const more = document.createElement("button");
+    more.className = "ghost-btn"; more.type = "button";
+    more.textContent = `Show more (${j.length - journalShown} older)`;
+    more.addEventListener("click", () => { journalShown += 50; renderJournal(); });
+    $("#journal-list").appendChild(more);
+  }
 }
 $("#event-add").addEventListener("click", () => {
   const date = $("#event-date").value, label = $("#event-label").value.trim();
@@ -1396,10 +2572,10 @@ $("#event-add").addEventListener("click", () => {
 $("#weekly-review").addEventListener("click", async e => {
   const out = $("#weekly-result"); e.target.disabled = true;
   out.innerHTML = '<div class="skeleton"></div><div class="skeleton short"></div>';
-  const j = store.get("journal", []).slice(-7);
+  const j = aiPersonalConsent() ? store.get("journal", []).slice(-7) : [];
   try{
     const d = await apiPost("/chat", {mode:"chat", messages:[{role:"user",
-      content:`Write my weekly review from these journal entries: ${JSON.stringify(j).slice(0,3000)}. ` +
+      content:`Write my weekly review ${j.length ? `from these journal entries: ${redact(JSON.stringify(j)).slice(0,3000)}` : "from my chart and timing (journal sharing is off)"}. ` +
       `Name the pattern you see, one win, one leak, and one focus for next week. Cite my chart/dasha where relevant.`}],
       context: chatContext()}, 90000);
     out.innerHTML = `<div class="card glass"><h3>Weekly review</h3><p style="white-space:pre-wrap">${esc(d.reply)}</p></div>`;
@@ -1428,13 +2604,29 @@ $("#data-export").addEventListener("click", () => {
 });
 $("#data-reset").addEventListener("click", () => {
   if (!confirm("Delete profile, journal, chats and readings from this device?")) return;
-  ["profile","journal","chat","readings","chartsCache","greeting","settings","partner","lifeEvents","mantra"]
+  ["profile","journal","chat","readings","chartsCache","deepCache","greeting","settings","partner","lifeEvents","mantra","aiPersonalContext","panchangCache","currentPlace","engineVersion"]
     .forEach(k => store.del(k));
-  profile = null; charts = null; panchang = null; show("onboard");
+  profile = null; charts = null; chartsMeta = null; panchang = null; engineVersion = null;
+  deepData = null; deepMeta = null; deepStale = false; deepError = null;
+  show("onboard");
 });
 
 /* ---------- boot ---------- */
 applyI18n();
 syncSettingsUI();
+syncPlaceUI();
+restorePanchangCache(); // stale-labelled first paint; live fetch follows
 show(profile ? "today" : "onboard");
-if ("serviceWorker" in navigator) navigator.serviceWorker.register("sw.js").catch(()=>{});
+// Engine-version check on every launch: an upgraded backend purges all
+// derived caches above, then the visible screen re-pulls live data.
+checkEngine().then(async () => {
+  if (!profile) return;
+  await Promise.allSettled([fetchPanchang(), ensureFreshData()]);
+  renderRail();
+  if (currentScreen === "today") { renderTodayPanels();
+    renderPanchangInto($("#today-panchang"), true); }
+  if (currentScreen === "deep") renderDeep();
+  if (currentScreen === "panchang") renderPanchangScreen();
+});
+if ("serviceWorker" in navigator)
+  navigator.serviceWorker.register("sw.js").then(r => r.update()).catch(()=>{});
